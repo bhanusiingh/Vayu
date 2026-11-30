@@ -1,0 +1,313 @@
+"""Low-latency streaming Ollama brain client (sync + async)."""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from collections.abc import AsyncIterator, Iterator
+from typing import Any
+
+import ollama
+
+from vayu.config import Settings, get_settings
+from vayu.core import diagnostics
+from vayu.core.diagnostics import GpuResidencyStatus
+from vayu.core.prompts import VAYU_SYSTEM_PROMPT
+from vayu.core.types import Message, StreamEvent, TurnMetrics
+
+_INT_PATTERN = re.compile(r"^-?\d+$")
+
+
+def resolve_keep_alive(value: str | int | float) -> int | float | str:
+    """Normalize numeric keep_alive strings like '-1' to ints for Ollama's Go API.
+
+    Ollama rejects string `"-1"` with `missing unit in duration "-1"`, whereas
+    integer `-1` keeps the model permanently loaded in VRAM. Duration strings
+    such as `"5m"` are passed through unchanged.
+    """
+    if isinstance(value, str):
+        stripped = value.strip()
+        if _INT_PATTERN.match(stripped):
+            return int(stripped)
+        return stripped
+    return value
+
+
+def _get_field(obj: Any, name: str, default: Any = None) -> Any:
+    """Read an attribute or mapping key uniformly from Ollama models or dicts."""
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _normalize_tool_call(raw_call: Any) -> dict[str, Any]:
+    """Normalize an Ollama tool call object or dict into `{name, arguments}`."""
+    func = _get_field(raw_call, "function")
+    if func is not None:
+        name = _get_field(func, "name", "")
+        arguments = _get_field(func, "arguments", {})
+    else:
+        name = _get_field(raw_call, "name", "")
+        arguments = _get_field(raw_call, "arguments", {})
+
+    if isinstance(arguments, str):
+        try:
+            parsed = json.loads(arguments)
+            arguments = parsed if isinstance(parsed, dict) else {"raw": arguments}
+        except json.JSONDecodeError:
+            arguments = {"raw": arguments}
+    elif arguments is None:
+        arguments = {}
+    else:
+        arguments = dict(arguments)
+
+    return {"name": str(name), "arguments": arguments}
+
+
+class _TurnAccumulator:
+    """Shared state machine converting raw Ollama stream chunks into `StreamEvent`s."""
+
+    def __init__(self, start_time: float) -> None:
+        self.start_time = start_time
+        self.first_token_time: float | None = None
+        self.thinking_parts: list[str] = []
+        self.content_parts: list[str] = []
+        self.tool_calls: list[dict[str, Any]] = []
+        self.done_chunk: Any = None
+
+    def process_chunk(self, chunk: Any) -> list[StreamEvent]:
+        events: list[StreamEvent] = []
+        msg = _get_field(chunk, "message")
+
+        thinking = _get_field(msg, "thinking")
+        if thinking:
+            self._mark_first_token()
+            self.thinking_parts.append(thinking)
+            events.append(StreamEvent(type="thinking", text=thinking))
+
+        content = _get_field(msg, "content")
+        if content:
+            self._mark_first_token()
+            self.content_parts.append(content)
+            events.append(StreamEvent(type="content", text=content))
+
+        raw_tool_calls = _get_field(msg, "tool_calls")
+        if raw_tool_calls:
+            self._mark_first_token()
+            for raw_call in raw_tool_calls:
+                normalized = _normalize_tool_call(raw_call)
+                self.tool_calls.append(normalized)
+                events.append(StreamEvent(type="tool_call", tool_call=normalized))
+
+        if _get_field(chunk, "done", False):
+            self.done_chunk = chunk
+
+        return events
+
+    def build_done_event(self) -> StreamEvent:
+        end_time = time.perf_counter()
+        total_ms = max(0.0, (end_time - self.start_time) * 1000.0)
+        if self.first_token_time is not None:
+            ttft_ms = max(0.0, (self.first_token_time - self.start_time) * 1000.0)
+        else:
+            ttft_ms = total_ms
+
+        chunk = self.done_chunk
+        eval_count = int(_get_field(chunk, "eval_count") or 0)
+        prompt_eval_count = int(_get_field(chunk, "prompt_eval_count") or 0)
+        eval_duration_ns = int(_get_field(chunk, "eval_duration") or 0)
+        prompt_eval_duration_ns = int(_get_field(chunk, "prompt_eval_duration") or 0)
+        load_duration_ns = int(_get_field(chunk, "load_duration") or 0)
+
+        if eval_count > 0 and eval_duration_ns > 0:
+            tokens_per_sec = eval_count / (eval_duration_ns / 1_000_000_000)
+        elif eval_count > 0 and total_ms > 0:
+            tokens_per_sec = eval_count / (total_ms / 1000.0)
+        else:
+            tokens_per_sec = 0.0
+
+        metrics = TurnMetrics(
+            ttft_ms=round(ttft_ms, 2),
+            total_ms=round(total_ms, 2),
+            tokens_per_sec=round(tokens_per_sec, 2),
+            eval_count=eval_count,
+            prompt_eval_count=prompt_eval_count,
+            prompt_eval_ms=round(prompt_eval_duration_ns / 1_000_000, 2),
+            eval_ms=round(eval_duration_ns / 1_000_000, 2),
+            load_ms=round(load_duration_ns / 1_000_000, 2),
+        )
+        return StreamEvent(type="done", metrics=metrics)
+
+    def build_assistant_message(self) -> Message:
+        ollama_tool_calls = (
+            [{"function": {"name": tc["name"], "arguments": tc["arguments"]}} for tc in self.tool_calls]
+            if self.tool_calls
+            else None
+        )
+        return Message(
+            role="assistant",
+            content="".join(self.content_parts),
+            thinking="".join(self.thinking_parts) or None,
+            tool_calls=ollama_tool_calls,
+        )
+
+    def _mark_first_token(self) -> None:
+        if self.first_token_time is None:
+            self.first_token_time = time.perf_counter()
+
+
+class VayuBrain:
+    """Streaming Ollama brain with dynamic think toggle, vision inputs, and VRAM pinning."""
+
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        *,
+        client: ollama.Client | None = None,
+        async_client: ollama.AsyncClient | None = None,
+        system_prompt: str = VAYU_SYSTEM_PROMPT,
+    ) -> None:
+        self.settings = settings or get_settings()
+        self.client = client or ollama.Client(host=self.settings.OLLAMA_HOST)
+        self._async_client = async_client
+        self.system_prompt = system_prompt
+        self.history: list[Message] = []
+
+    @property
+    def async_client(self) -> ollama.AsyncClient:
+        if self._async_client is None:
+            self._async_client = ollama.AsyncClient(host=self.settings.OLLAMA_HOST)
+        return self._async_client
+
+    def clear_history(self) -> None:
+        """Reset conversation history while keeping the system prompt intact."""
+        self.history.clear()
+
+    def add_message(self, message: Message) -> None:
+        """Append a message (e.g., a Phase 2 tool result) and enforce the history window."""
+        self.history.append(message)
+        self._trim_history()
+
+    def warmup(self) -> GpuResidencyStatus:
+        """Load the model into VRAM with configured `NUM_CTX` and verify GPU residency."""
+        self.client.generate(
+            model=self.settings.MODEL_NAME,
+            prompt="",
+            keep_alive=resolve_keep_alive(self.settings.KEEP_ALIVE),
+            options={"num_ctx": self.settings.NUM_CTX},
+        )
+        return diagnostics.check_gpu_residency(
+            self.settings.OLLAMA_HOST,
+            self.settings.MODEL_NAME,
+        )
+
+    async def awarmup(self) -> GpuResidencyStatus:
+        """Async version of `warmup()`."""
+        await self.async_client.generate(
+            model=self.settings.MODEL_NAME,
+            prompt="",
+            keep_alive=resolve_keep_alive(self.settings.KEEP_ALIVE),
+            options={"num_ctx": self.settings.NUM_CTX},
+        )
+        return await diagnostics.acheck_gpu_residency(
+            self.settings.OLLAMA_HOST,
+            self.settings.MODEL_NAME,
+        )
+
+    def chat_stream(
+        self,
+        user_text: str,
+        images: list[str] | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        think: bool | None = None,
+    ) -> Iterator[StreamEvent]:
+        """Stream a chat turn synchronously, yielding structured `StreamEvent` items."""
+        user_msg, chat_kwargs = self._prepare_chat_call(
+            user_text=user_text,
+            images=images,
+            tools=tools,
+            think=think,
+        )
+        acc = _TurnAccumulator(start_time=time.perf_counter())
+        stream = self.client.chat(**chat_kwargs)
+        for chunk in stream:
+            for event in acc.process_chunk(chunk):
+                yield event
+
+        self._commit_turn(user_msg, acc.build_assistant_message())
+        yield acc.build_done_event()
+
+    async def achat_stream(
+        self,
+        user_text: str,
+        images: list[str] | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        think: bool | None = None,
+    ) -> AsyncIterator[StreamEvent]:
+        """Stream a chat turn asynchronously, yielding structured `StreamEvent` items."""
+        user_msg, chat_kwargs = self._prepare_chat_call(
+            user_text=user_text,
+            images=images,
+            tools=tools,
+            think=think,
+        )
+        acc = _TurnAccumulator(start_time=time.perf_counter())
+        stream = await self.async_client.chat(**chat_kwargs)
+        async for chunk in stream:
+            for event in acc.process_chunk(chunk):
+                yield event
+
+        self._commit_turn(user_msg, acc.build_assistant_message())
+        yield acc.build_done_event()
+
+    def _prepare_chat_call(
+        self,
+        *,
+        user_text: str,
+        images: list[str] | None,
+        tools: list[dict[str, Any]] | None,
+        think: bool | None,
+    ) -> tuple[Message, dict[str, Any]]:
+        use_think = self.settings.DEFAULT_THINK if think is None else think
+        user_msg = Message(role="user", content=user_text, images=images)
+
+        messages: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
+        for msg in self.history:
+            messages.append(msg.to_ollama_dict())
+        messages.append(user_msg.to_ollama_dict())
+
+        chat_kwargs: dict[str, Any] = {
+            "model": self.settings.MODEL_NAME,
+            "messages": messages,
+            "stream": True,
+            "think": use_think,
+            "keep_alive": resolve_keep_alive(self.settings.KEEP_ALIVE),
+            "options": {
+                "num_ctx": self.settings.NUM_CTX,
+                "temperature": self.settings.TEMPERATURE,
+            },
+        }
+        if tools is not None:
+            chat_kwargs["tools"] = tools
+
+        return user_msg, chat_kwargs
+
+    def _commit_turn(self, user_msg: Message, assistant_msg: Message) -> None:
+        self.history.append(user_msg)
+        self.history.append(assistant_msg)
+        self._trim_history()
+
+    def _trim_history(self) -> None:
+        """Retain at most `MAX_HISTORY_TURNS` user-initiated turns in history."""
+        max_turns = self.settings.MAX_HISTORY_TURNS
+        if max_turns <= 0:
+            self.history.clear()
+            return
+
+        user_indices = [idx for idx, msg in enumerate(self.history) if msg.role == "user"]
+        if len(user_indices) > max_turns:
+            cutoff = user_indices[-max_turns]
+            self.history = self.history[cutoff:]
