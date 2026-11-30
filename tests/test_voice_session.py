@@ -17,8 +17,9 @@ from vayu.core.brain import VayuBrain
 from vayu.core.fast_path import FastPathRouter
 from vayu.tools import build_default_registry
 from vayu.voice.session import VoiceSession, is_standby_phrase, parse_spoken_confirmation
-from vayu.voice.stt import FasterWhisperSTT, TranscriptionResult
+from vayu.voice.stt import FasterWhisperSTT, TranscriptionResult, normalize_transcript
 from vayu.voice.tts import PiperTTS
+from vayu.voice.wakeword import VayuKeywordWakeDetector, WakeWordDetector, extract_wake_command
 
 
 class _FakeVoice:
@@ -375,3 +376,225 @@ def test_voice_session_hands_free_exits_followup_on_sleep_phrase() -> None:
         assert parse_spoken_confirmation("Nahi cancel") is False
     finally:
         tts.shutdown()
+
+
+def test_voice_session_default_uses_vayu_keyword_wakeword_and_openwakeword_override() -> None:
+    mock_client = MagicMock()
+    brain = VayuBrain(settings=_make_settings(), client=mock_client)
+    agent = VayuAgent(brain=brain, registry=build_default_registry())
+    fake_stt = MagicMock(spec=FasterWhisperSTT)
+    tts = PiperTTS(voice=_FakeVoice(), output_stream_factory=lambda **kw: _DummyStream(**kw))
+    try:
+        s1 = VoiceSession(
+            agent=agent,
+            settings=_make_settings(WAKE_WORD_MODEL_PATH="nonexistent/vayu.onnx"),
+            stt=fake_stt,
+            tts=tts,
+        )
+        assert isinstance(s1.wakeword, VayuKeywordWakeDetector)
+        assert s1.wakeword.active_model_name == "vayu"
+
+        s2 = VoiceSession(
+            agent=agent,
+            settings=_make_settings(WAKE_WORD_ENGINE="openwakeword"),
+            stt=fake_stt,
+            tts=tts,
+        )
+        assert isinstance(s2.wakeword, WakeWordDetector)
+    finally:
+        tts.shutdown()
+
+
+def test_vayu_wake_command_extraction_and_transcript_normalization() -> None:
+    assert extract_wake_command("Hey Vayu") == (True, "")
+    assert extract_wake_command("Vayu, open YouTube") == (True, "open YouTube")
+    assert extract_wake_command("Wayu open downloads") == (True, "open downloads")
+    assert extract_wake_command("open chrome") == (False, "")
+
+    assert normalize_transcript("open what's app in braille") == "open WhatsApp in brave"
+    assert normalize_transcript("close braille tab") == "close brave tab"
+
+    fake_stt = MagicMock(spec=FasterWhisperSTT)
+    fake_stt.transcribe.return_value = TranscriptionResult(
+        text="Vayu, what time is it", language="en", latency_ms=25.0, duration_sec=0.9
+    )
+    detector = VayuKeywordWakeDetector(fake_stt, cooldown_sec=2.0)
+    assert detector.process_utterance_audio(_dummy_audio()) == ("vayu", "what time is it")
+    # Enforces cooldown immediately after trigger
+    assert detector.process_utterance_audio(_dummy_audio()) is None
+
+
+def test_voice_session_hands_free_executes_one_breath_inline_command() -> None:
+    stop_event = threading.Event()
+    mock_client = MagicMock()
+    brain = VayuBrain(settings=_make_settings(), client=mock_client)
+    agent = VayuAgent(brain=brain, registry=build_default_registry(), fast_path=FastPathRouter())
+
+    fake_stt = MagicMock(spec=FasterWhisperSTT)
+    fake_voice = _FakeVoice()
+    tts = PiperTTS(voice=fake_voice, output_stream_factory=lambda **kw: _DummyStream(**kw))
+
+    fake_wake = MagicMock()
+    fake_wake.degraded = False
+    fake_wake.active_model_name = "vayu"
+    fake_wake.status_message = "Wake word active: 'Vayu'"
+
+    def _wake_once(*, stop_event=None):
+        if fake_wake.wait_for_wake_word.call_count == 1:
+            return ("vayu", "what time is it")
+        stop_event.set()
+        return None
+
+    fake_wake.wait_for_wake_word.side_effect = _wake_once
+
+    record_calls = 0
+
+    def _never_reprompt_record(**kwargs):
+        nonlocal record_calls
+        record_calls += 1
+        return np.zeros(0, dtype=np.int16)
+
+    session = VoiceSession(
+        agent=agent,
+        settings=_make_settings(VOICE_FOLLOWUP_SECONDS=0.0),
+        stt=fake_stt,
+        tts=tts,
+        wakeword=fake_wake,
+        record_fn=_never_reprompt_record,
+        play_chime_fn=lambda *a, **kw: None,
+        key_poll_fn=lambda: None,
+    )
+
+    try:
+        session.run_hands_free(stop_event=stop_event)
+        assert record_calls == 0
+        assert len(fake_voice.spoken) >= 1
+        mock_client.chat.assert_not_called()
+    finally:
+        tts.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("spoken_reply", "expected_sent"),
+    [
+        ("yes confirm", True),
+        ("yes maybe", False),
+        ("", False),
+    ],
+)
+def test_voice_session_whatsapp_spoken_confirmation(
+    spoken_reply: str,
+    expected_sent: bool,
+) -> None:
+    sent_calls: list[tuple[str, str]] = []
+    registry = build_default_registry()
+    registry.register(
+        name="send_whatsapp_message",
+        description="Mock WhatsApp confirm test",
+        parameters={
+            "type": "object",
+            "properties": {
+                "contact": {"type": "string"},
+                "message": {"type": "string"},
+                "send": {"type": "boolean"},
+            },
+            "required": ["contact", "message"],
+        },
+        handler=lambda contact, message, send=True: (
+            sent_calls.append((contact, message)) or f"Sent WhatsApp message to '{contact}': {message}"
+        ),
+        requires_confirmation=True,
+    )
+
+    mock_client = MagicMock()
+    mock_client.chat.side_effect = [
+        iter(
+            [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "function": {
+                                    "name": "send_whatsapp_message",
+                                    "arguments": {"contact": "Mom", "message": "I reached home"},
+                                }
+                            }
+                        ],
+                    },
+                    "done": False,
+                },
+                {"message": {"role": "assistant", "content": ""}, "done": True, "eval_count": 5, "eval_duration": 50_000_000},
+            ]
+        ),
+        iter(
+            [
+                {"message": {"role": "assistant", "content": "Handled."}, "done": False},
+                {"message": {"role": "assistant", "content": ""}, "done": True, "eval_count": 2, "eval_duration": 20_000_000},
+            ]
+        ),
+    ]
+
+    brain = VayuBrain(settings=_make_settings(), client=mock_client)
+    agent = VayuAgent(brain=brain, registry=registry)
+    fake_stt = MagicMock(spec=FasterWhisperSTT)
+    fake_stt.transcribe.side_effect = [
+        TranscriptionResult(text="send whatsapp message to Mom saying I reached home", language="en", latency_ms=30.0, duration_sec=1.0),
+        TranscriptionResult(text=spoken_reply, language="en", latency_ms=20.0, duration_sec=0.6),
+    ]
+
+    fake_voice = _FakeVoice()
+    tts = PiperTTS(voice=fake_voice, output_stream_factory=lambda **kw: _DummyStream(**kw))
+    session = VoiceSession(
+        agent=agent,
+        settings=_make_settings(),
+        stt=fake_stt,
+        tts=tts,
+        record_fn=lambda **kw: _dummy_audio(),
+        play_chime_fn=lambda *a, **kw: None,
+        key_poll_fn=lambda: None,
+    )
+
+    try:
+        session.process_audio(_dummy_audio())
+        assert any("Mom" in s and "I reached home" in s for s in fake_voice.spoken)
+        if expected_sent:
+            assert sent_calls == [("Mom", "I reached home")]
+        else:
+            assert sent_calls == []
+    finally:
+        tts.shutdown()
+
+
+@pytest.mark.parametrize("exc_cls", [KeyboardInterrupt, EOFError])
+def test_cli_main_exits_cleanly_on_interrupt_or_eof(
+    monkeypatch: pytest.MonkeyPatch,
+    exc_cls: type[BaseException],
+) -> None:
+    import vayu.__main__ as cli_main
+    from vayu.core.diagnostics import GpuResidencyStatus
+
+    monkeypatch.setattr(
+        cli_main.diagnostics,
+        "check_ollama_health",
+        lambda host, model: SimpleNamespace(reachable=True, model_present=True, error=None),
+    )
+    monkeypatch.setattr(
+        cli_main.VayuBrain,
+        "warmup",
+        lambda self: GpuResidencyStatus(
+            model="qwen3.5:4b",
+            loaded=True,
+            size_bytes=3_000_000_000,
+            size_vram_bytes=3_000_000_000,
+            vram_percent=100.0,
+        ),
+    )
+    monkeypatch.setattr(
+        cli_main.Console,
+        "input",
+        lambda self, prompt="": (_ for _ in ()).throw(exc_cls()),
+    )
+
+    assert cli_main.main([]) == 0

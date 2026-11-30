@@ -127,6 +127,27 @@ class BrowserController:
         """Navigate Playwright to `url` and extract rendered visible text (JS-wall fallback)."""
         return self._submit(lambda: self._fetch_url_impl(url, max_chars=max_chars))
 
+    def close_tab(self, target: str = "") -> tuple[bool, str]:
+        """Close a matching Playwright tab (or active tab if `target` is empty)."""
+        if not self.is_running:
+            return False, "No active Vayu Playwright browser."
+        return self._submit(lambda: self._close_tab_impl(target))
+
+    def whatsapp_open_and_send(
+        self,
+        contact: str,
+        message: str,
+        *,
+        send: bool = True,
+    ) -> dict[str, Any]:
+        """Open/reuse WhatsApp Web in persistent profile, search `contact`, type & optionally send."""
+        cleaned_contact = contact.strip()
+        if not cleaned_contact:
+            return {"success": False, "status": "error", "message": "Recipient contact cannot be empty."}
+        return self._submit(
+            lambda: self._whatsapp_open_and_send_impl(cleaned_contact, message, send=send)
+        )
+
     def close(self) -> None:
         """Close any active Chromium context and stop the Playwright worker thread."""
         with self._worker_lock:
@@ -390,3 +411,306 @@ class BrowserController:
         page = self._ensure_page()
         page.goto(url, wait_until="domcontentloaded")
         return self._extract_current_page(max_chars=max_chars)
+
+    def _close_tab_impl(self, target: str = "") -> tuple[bool, str]:
+        if self._context is None:
+            return (False, "No active Playwright browser context.")
+
+        pages: list[Any] = []
+        raw_pages = getattr(self._context, "pages", None)
+        if raw_pages:
+            for page in raw_pages:
+                try:
+                    if hasattr(page, "is_closed") and page.is_closed():
+                        continue
+                except Exception:
+                    pass
+                pages.append(page)
+        elif self._page is not None:
+            try:
+                if not (hasattr(self._page, "is_closed") and self._page.is_closed()):
+                    pages.append(self._page)
+            except Exception:
+                pages.append(self._page)
+
+        if not pages:
+            return (False, "No open Playwright tabs.")
+
+        cleaned_target = target.strip()
+        matched_page: Any | None = None
+        if cleaned_target:
+            tokens = [tok for tok in cleaned_target.lower().split() if tok]
+            for page in reversed(pages):
+                try:
+                    title = str(page.title() or "")
+                except Exception:
+                    title = ""
+                url = str(getattr(page, "url", "") or "")
+                haystack = f"{title} {url}".lower()
+                if all(tok in haystack for tok in tokens):
+                    matched_page = page
+                    break
+            if matched_page is None:
+                return (False, f"No Playwright tab matched '{cleaned_target}'.")
+        else:
+            matched_page = self._page if self._page in pages else pages[-1]
+
+        try:
+            closed_label = str(matched_page.title() or getattr(matched_page, "url", "") or "tab").strip()
+        except Exception:
+            closed_label = str(getattr(matched_page, "url", "") or "tab").strip()
+
+        matched_page.close()
+
+        remaining: list[Any] = []
+        for page in getattr(self._context, "pages", []) or []:
+            if page is matched_page:
+                continue
+            try:
+                if hasattr(page, "is_closed") and page.is_closed():
+                    continue
+            except Exception:
+                pass
+            remaining.append(page)
+
+        if remaining:
+            self._page = remaining[-1]
+        else:
+            self._cleanup_browser_resources()
+
+        return (True, f"Closed Playwright tab: {closed_label or 'tab'}")
+
+    def _whatsapp_open_and_send_impl(
+        self,
+        contact: str,
+        message: str,
+        *,
+        send: bool = True,
+    ) -> dict[str, Any]:
+        cleaned_contact = contact.strip()
+        if not cleaned_contact:
+            return {
+                "success": False,
+                "status": "error",
+                "message": "Recipient contact cannot be empty.",
+            }
+        if not message or not message.strip():
+            return {
+                "success": False,
+                "status": "error",
+                "contact": cleaned_contact,
+                "message": "Message text cannot be empty.",
+            }
+
+        page = self._ensure_page()
+        current_url = str(getattr(page, "url", "") or "").lower()
+        if "web.whatsapp.com" not in current_url:
+            page.goto("https://web.whatsapp.com", wait_until="domcontentloaded")
+
+        search_selectors = (
+            'div[contenteditable="true"][data-tab="3"]',
+            '[data-testid="chat-list-search"]',
+            'div[role="textbox"][aria-label*="Search"]',
+            'div[contenteditable="true"][aria-label*="Search"]',
+            'input[aria-label*="Search"]',
+        )
+        qr_selectors = (
+            'canvas[aria-label*="Scan"]',
+            '[data-testid="qrcode"]',
+            '[data-testid="qrcode"] canvas',
+            'div[data-ref] canvas',
+        )
+
+        def _first_visible(selectors: tuple[str, ...]) -> Any | None:
+            for sel in selectors:
+                try:
+                    loc = page.locator(sel)
+                    if loc.count() > 0:
+                        return loc.first
+                except Exception:
+                    continue
+            return None
+
+        def _has_qr_login() -> bool:
+            if _first_visible(qr_selectors) is not None:
+                return True
+            try:
+                body_text = str(page.locator("body").inner_text() or "").lower()
+            except Exception:
+                body_text = ""
+            return (
+                "use whatsapp on your computer" in body_text
+                or "scan the qr code" in body_text
+                or "steps to log in" in body_text
+            )
+
+        search_box: Any | None = None
+        qr_detected = False
+        deadline = time.monotonic() + max(12.0, self.nav_timeout_ms / 1000.0)
+        while time.monotonic() <= deadline:
+            search_box = _first_visible(search_selectors)
+            if search_box is not None:
+                break
+            if _has_qr_login():
+                qr_detected = True
+                break
+            try:
+                page.wait_for_timeout(350)
+            except Exception:
+                time.sleep(0.35)
+
+        if qr_detected:
+            return {
+                "success": False,
+                "status": "login_required",
+                "contact": cleaned_contact,
+                "message": (
+                    "WhatsApp Web is not logged in yet. Please scan the QR code in the "
+                    "open Vayu browser window (one-time setup), then ask me to send the message again."
+                ),
+            }
+
+        if search_box is None:
+            return {
+                "success": False,
+                "status": "error",
+                "contact": cleaned_contact,
+                "message": "Timed out waiting for WhatsApp Web to finish loading.",
+            }
+
+        search_box.click()
+        try:
+            page.keyboard.press("Control+A")
+            page.keyboard.press("Backspace")
+        except Exception:
+            pass
+
+        try:
+            search_box.fill(cleaned_contact)
+        except Exception:
+            page.keyboard.insert_text(cleaned_contact)
+
+        target_lower = cleaned_contact.lower()
+        target_digits = "".join(ch for ch in cleaned_contact if ch.isdigit())
+
+        def _find_matching_chat() -> tuple[Any | None, str]:
+            row_selectors = (
+                '#pane-side span[title]',
+                'div[role="listitem"] span[title]',
+                'div[role="row"] span[title]',
+                'span[title]',
+            )
+            best_partial: tuple[Any | None, str] = (None, "")
+            for sel in row_selectors:
+                try:
+                    loc = page.locator(sel)
+                    count = min(int(loc.count()), 25)
+                except Exception:
+                    continue
+                for idx in range(count):
+                    candidate = loc.nth(idx)
+                    try:
+                        title = str(candidate.get_attribute("title") or candidate.inner_text() or "").strip()
+                    except Exception:
+                        title = ""
+                    if not title:
+                        continue
+                    t_low = title.lower()
+                    if t_low == target_lower:
+                        return (candidate, title)
+                    if best_partial[0] is None:
+                        title_digits = "".join(ch for ch in title if ch.isdigit())
+                        if target_lower in t_low or (target_digits and len(target_digits) >= 7 and target_digits in title_digits):
+                            best_partial = (candidate, title)
+            return best_partial
+
+        matched_chat: Any | None = None
+        resolved_contact = cleaned_contact
+        search_deadline = time.monotonic() + 5.0
+        while time.monotonic() <= search_deadline:
+            matched_chat, resolved_name = _find_matching_chat()
+            if matched_chat is not None:
+                resolved_contact = resolved_name or cleaned_contact
+                break
+            try:
+                page.wait_for_timeout(300)
+            except Exception:
+                time.sleep(0.3)
+
+        if matched_chat is None:
+            return {
+                "success": False,
+                "status": "not_found",
+                "contact": cleaned_contact,
+                "message": f"Could not find a WhatsApp chat matching '{cleaned_contact}'.",
+            }
+
+        matched_chat.click()
+        try:
+            page.wait_for_timeout(300)
+        except Exception:
+            time.sleep(0.3)
+
+        composer_selectors = (
+            'footer div[contenteditable="true"][data-tab="10"]',
+            'footer div[contenteditable="true"]',
+            'div[contenteditable="true"][data-tab="10"]',
+            'div[contenteditable="true"][aria-label*="Type a message"]',
+            'div[contenteditable="true"][title="Type a message"]',
+        )
+        composer = _first_visible(composer_selectors)
+        if composer is None:
+            return {
+                "success": False,
+                "status": "error",
+                "contact": resolved_contact,
+                "message": f"Opened chat for '{resolved_contact}', but could not find the message input box.",
+            }
+
+        composer.click()
+        lines = message.splitlines() or [message]
+        try:
+            for idx, line in enumerate(lines):
+                if line:
+                    page.keyboard.insert_text(line)
+                if idx < len(lines) - 1:
+                    page.keyboard.press("Shift+Enter")
+        except Exception:
+            composer.fill(message)
+
+        if not send:
+            return {
+                "success": True,
+                "status": "drafted",
+                "contact": resolved_contact,
+                "message": f"Drafted WhatsApp message to '{resolved_contact}'.",
+            }
+
+        try:
+            page.wait_for_timeout(150)
+        except Exception:
+            time.sleep(0.15)
+
+        send_btn = _first_visible(
+            (
+                'button[aria-label="Send"]',
+                'span[data-icon="send"]',
+                '[data-testid="send"]',
+            )
+        )
+        if send_btn is not None:
+            send_btn.click()
+        else:
+            page.keyboard.press("Enter")
+
+        try:
+            page.wait_for_timeout(400)
+        except Exception:
+            time.sleep(0.4)
+
+        return {
+            "success": True,
+            "status": "sent",
+            "contact": resolved_contact,
+            "message": f"Sent WhatsApp message to '{resolved_contact}'.",
+        }

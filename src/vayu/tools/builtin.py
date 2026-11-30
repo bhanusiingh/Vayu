@@ -10,6 +10,9 @@ from vayu.tools.browser import (
     search_web,
 )
 from vayu.tools.browser_controller import BrowserController
+from vayu.tools.browser_profiles import create_browser_profile
+from vayu.tools.desktop_control import close_browser_tab
+from vayu.tools.whatsapp import send_whatsapp_message
 from vayu.tools.filesystem import (
     append_to_file,
     create_and_write_file,
@@ -198,7 +201,7 @@ def build_default_registry(
                 },
                 "profile": {
                     "type": "string",
-                    "description": "Optional profile display name or Google account name (e.g., 'Bhanu').",
+                    "description": "Optional profile display name, Google account name (e.g., 'Bhanu'), or 'guest' for Guest mode.",
                 },
             },
             "required": ["browser"],
@@ -440,6 +443,93 @@ def build_default_registry(
             "required": [],
         },
         handler=_take_screenshot,
+    )
+
+    registry.register(
+        name="create_browser_profile",
+        description=(
+            "Create a new persistent browser profile (Chrome, Brave, or Edge) with a custom display name "
+            "and optionally open it immediately. Do NOT use this for Guest mode — use "
+            "open_in_browser(browser=..., profile='guest') instead."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "browser": {
+                    "type": "string",
+                    "enum": ["chrome", "brave", "edge"],
+                    "description": "Target browser ('chrome', 'brave', or 'edge').",
+                },
+                "profile_name": {
+                    "type": "string",
+                    "description": "Display name for the new browser profile (e.g., 'Work', 'Vayu').",
+                },
+                "open_now": {
+                    "type": "boolean",
+                    "description": "Whether to launch the browser immediately with the new profile (default: true).",
+                },
+            },
+            "required": ["browser", "profile_name"],
+        },
+        handler=create_browser_profile,
+    )
+
+    def _close_browser_tab(target: str = "") -> str:
+        return close_browser_tab(target=target, controller=controller)
+
+    registry.register(
+        name="close_browser_tab",
+        description=(
+            "Close an open browser tab (works for Chrome, Brave, Edge, and Vayu's Playwright browser). "
+            "Pass target such as 'whatsapp', 'youtube', 'brave', 'chrome', or leave empty for the active tab."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": "Optional site, page title keyword, or browser name; empty closes the active browser tab.",
+                }
+            },
+            "required": [],
+        },
+        handler=_close_browser_tab,
+    )
+
+    def _send_whatsapp_message(contact: str, message: str, send: bool = True) -> str:
+        return send_whatsapp_message(
+            contact=contact,
+            message=message,
+            send=send,
+            controller=controller,
+        )
+
+    registry.register(
+        name="send_whatsapp_message",
+        description=(
+            "Open WhatsApp Web in Vayu's persistent session, search for a contact, type a message, "
+            "and send it (requires user confirmation). If the user did not provide message text, ask them first."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "contact": {
+                    "type": "string",
+                    "description": "Recipient contact name or phone number on WhatsApp.",
+                },
+                "message": {
+                    "type": "string",
+                    "description": "Message text to send or draft.",
+                },
+                "send": {
+                    "type": "boolean",
+                    "description": "True (default) to send immediately after typing; false to draft only.",
+                },
+            },
+            "required": ["contact", "message"],
+        },
+        handler=_send_whatsapp_message,
+        requires_confirmation=True,
     )
 
     return registry

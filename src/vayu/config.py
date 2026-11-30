@@ -76,7 +76,15 @@ class Settings(BaseSettings):
     )
     WAKE_WORD_ENABLED: bool = Field(
         default=True,
-        description="Enable openWakeWord listening in hands-free voice mode.",
+        description="Enable wake word listening in hands-free voice mode.",
+    )
+    WAKE_WORD_ENGINE: str = Field(
+        default="vad_keyword",
+        description='Wake word engine: "vad_keyword" (native Vayu via STT) or "openwakeword".',
+    )
+    WAKE_WORD_NAME: str = Field(
+        default="vayu",
+        description='Primary spoken wake word for vad_keyword mode (default: "vayu").',
     )
     WAKE_WORD_MODEL_PATH: str = Field(
         default="models/wakeword/vayu.onnx",

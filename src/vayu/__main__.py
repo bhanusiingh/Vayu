@@ -164,11 +164,16 @@ def _render_audio_devices(console: Console) -> None:
 
 def _prompt_tool_confirmation(console: Console, tool_name: str, tool_args: dict[str, Any]) -> bool:
     """Ask the user for interactive confirmation before running a destructive tool."""
-    args_str = json.dumps(tool_args, ensure_ascii=False)
+    if tool_name == "send_whatsapp_message":
+        contact = str(tool_args.get("contact", "")).strip() or "unknown"
+        message = str(tool_args.get("message", "")).strip()
+        action = "send" if bool(tool_args.get("send", True)) else "draft"
+        prompt = f"[yellow][Confirm][/] WhatsApp ({action}) to [bold]{contact}[/]: {message!r} ? [y/N]: "
+    else:
+        args_str = json.dumps(tool_args, ensure_ascii=False)
+        prompt = f"[yellow][Confirm][/] Allow [bold]{tool_name}[/]({args_str}) ? [y/N]: "
     try:
-        answer = console.input(
-            f"[yellow][Confirm][/] Allow [bold]{tool_name}[/]({args_str}) ? [y/N]: "
-        )
+        answer = console.input(prompt)
     except (EOFError, KeyboardInterrupt):
         console.print()
         return False
@@ -347,24 +352,30 @@ def main(argv: list[str] | None = None) -> int:
     speak_enabled = False
     voice_session: VoiceSession | None = None
 
-    with console.status(f"[cyan]Checking Ollama at {settings.OLLAMA_HOST}...[/]"):
-        health = diagnostics.check_ollama_health(settings.OLLAMA_HOST, settings.MODEL_NAME)
+    try:
+        with console.status(f"[cyan]Checking Ollama at {settings.OLLAMA_HOST}...[/]"):
+            health = diagnostics.check_ollama_health(settings.OLLAMA_HOST, settings.MODEL_NAME)
 
-    if not health.reachable:
-        console.print(f"[red]Startup failed:[/] {health.error}")
-        console.print("[dim]Ensure Ollama is running (`ollama serve` or Windows tray app) and retry.[/]")
-        return 1
-
-    if not health.model_present:
-        console.print(f"[red]Model unavailable:[/] {health.error}")
-        return 1
-
-    with console.status(f"[cyan]Warming up {settings.MODEL_NAME} in VRAM (num_ctx={settings.NUM_CTX})...[/]"):
-        try:
-            residency = brain.warmup()
-        except Exception as exc:
-            console.print(f"[red]Warmup failed:[/] {exc}")
+        if not health.reachable:
+            console.print(f"[red]Startup failed:[/] {health.error}")
+            console.print("[dim]Ensure Ollama is running (`ollama serve` or Windows tray app) and retry.[/]")
             return 1
+
+        if not health.model_present:
+            console.print(f"[red]Model unavailable:[/] {health.error}")
+            return 1
+
+        with console.status(f"[cyan]Warming up {settings.MODEL_NAME} in VRAM (num_ctx={settings.NUM_CTX})...[/]"):
+            try:
+                residency = brain.warmup()
+            except Exception as exc:
+                console.print(f"[red]Warmup failed:[/] {exc}")
+                return 1
+    except (KeyboardInterrupt, EOFError):
+        console.print("\n[dim]Startup cancelled. Exiting Vayu.[/]")
+        if browser_controller is not None:
+            browser_controller.close()
+        return 0
 
     _render_startup_panel(
         console,
@@ -536,14 +547,30 @@ def main(argv: list[str] | None = None) -> int:
                     settings.MODEL_NAME,
                 )
                 _print_turn_footer(console, done_event, live_residency)
+    except (KeyboardInterrupt, EOFError):
+        console.print("\n[dim]Interrupted. Exiting Vayu.[/]")
+        return 0
     finally:
         if browser_controller is not None:
-            browser_controller.close()
+            try:
+                browser_controller.close()
+            except Exception:
+                pass
         if voice_session is not None:
-            voice_session.tts.shutdown()
+            try:
+                voice_session.tts.shutdown()
+            except Exception:
+                pass
 
     return 0
 
 
+def _entrypoint() -> int:
+    try:
+        return main()
+    except (KeyboardInterrupt, EOFError):
+        return 0
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(_entrypoint())

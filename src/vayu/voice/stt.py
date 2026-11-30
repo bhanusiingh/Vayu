@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -10,8 +11,31 @@ import numpy as np
 from pydantic import BaseModel
 
 DEFAULT_INITIAL_PROMPT = (
-    "Vayu, Hinglish, C++, YouTube, Downloads, Desktop, VS Code, binary search"
+    "Vayu, Hey Vayu, Brave, Chrome, Edge, WhatsApp, YouTube, Guest profile, "
+    "Ashwani, Bhanu, Hinglish, C++, binary search, Downloads, Desktop, VS Code."
 )
+
+_BRAILLE_IN_BROWSER_RE = re.compile(
+    r"\b((?:in|on|open|close|from|via|launch|switch\s+to)\s+)braille\b",
+    re.IGNORECASE,
+)
+_BRAILLE_BROWSER_RE = re.compile(r"\bbraille(\s+(?:browser|tab|profile|window))\b", re.IGNORECASE)
+_WHATSAPP_SPLIT_RE = re.compile(
+    r"\b((?:open|close|on|in|to|via|check|message)\s+)what(?:'s|\s+is|\s*)?\s+app\b",
+    re.IGNORECASE,
+)
+
+
+def normalize_transcript(text: str) -> str:
+    """Clean obvious Whisper homophone mishearings in browser/app commands."""
+    cleaned = " ".join(text.strip().split())
+    if not cleaned:
+        return ""
+
+    cleaned = _BRAILLE_IN_BROWSER_RE.sub(r"\1brave", cleaned)
+    cleaned = _BRAILLE_BROWSER_RE.sub(r"brave\1", cleaned)
+    cleaned = _WHATSAPP_SPLIT_RE.sub(r"\1WhatsApp", cleaned)
+    return cleaned
 
 
 class TranscriptionResult(BaseModel):
@@ -95,7 +119,8 @@ class FasterWhisperSTT:
                 initial_prompt=self.initial_prompt,
             )
             parts = [seg.text.strip() for seg in segments if getattr(seg, "text", "").strip()]
-            text = " ".join(parts).strip()
+            raw_text = " ".join(parts).strip()
+            text = normalize_transcript(raw_text)
             detected_lang = getattr(info, "language", None) or language or "en"
         except ValueError:
             # faster-whisper can raise ValueError if VAD strips 100% of a silent buffer

@@ -26,8 +26,24 @@ _BROWSERS = r"(chrome|google\s+chrome|brave(?:\s+browser)?|edge|microsoft\s+edge
 _OPEN_VERB = r"(?:open|launch|start|run|kholo|khol\s+do|open\s+karo)"
 
 # Browser + profile + optional site (checked before generic "and" guard)
+_BROWSER_GUEST_RE = re.compile(
+    rf"^{_OPEN_VERB}\s+{_BROWSERS}\s+(?:in\s+)?guest(?:\s+mode|\s+profile)?$",
+    re.IGNORECASE,
+)
 _BROWSER_SITE_PROFILE_RE = re.compile(
     rf"^{_OPEN_VERB}\s+(.+?)\s+in\s+{_BROWSERS}\s+(?:with|using)\s+(?:the\s+)?(?:profile\s+)?(.+?)(?:\s+profile)?$",
+    re.IGNORECASE,
+)
+_CLOSE_TAB_IN_BROWSER_RE = re.compile(
+    r"^close\s+(?:the\s+)?(?:active\s+|current\s+|this\s+)?tab\s+in\s+(.+)$",
+    re.IGNORECASE,
+)
+_CLOSE_TARGET_TAB_RE = re.compile(
+    r"^close\s+(?:the\s+)?(.+?)\s+tab(?:\s+in\s+(.+))?$",
+    re.IGNORECASE,
+)
+_CLOSE_THIS_TAB_RE = re.compile(
+    r"^close\s+(?:the\s+)?(?:active\s+|current\s+|this\s+)?tab$",
     re.IGNORECASE,
 )
 _BROWSER_PROFILE_RE_1 = re.compile(
@@ -221,6 +237,10 @@ class FastPathRouter:
         if self._has_multistep_or_generative_cue(raw):
             return None
 
+        close_tab_match = self._match_close_tab(cleaned)
+        if close_tab_match is not None:
+            return close_tab_match
+
         ctrl_action = _BROWSER_CONTROL_MAP.get(cleaned.lower())
         if ctrl_action is not None:
             return FastPathMatch(
@@ -264,12 +284,67 @@ class FastPathRouter:
 
         return self._route_open_target(target)
 
+    def _match_close_tab(self, cleaned: str) -> FastPathMatch | None:
+        def _normalize_target_part(part: str) -> str:
+            cleaned_part = part.strip().strip('"').strip("'")
+            if not cleaned_part:
+                return ""
+            if re.fullmatch(_BROWSERS, cleaned_part, re.IGNORECASE):
+                return _canonical_browser(cleaned_part)
+            return cleaned_part
+
+        if _CLOSE_THIS_TAB_RE.match(cleaned):
+            return FastPathMatch(
+                tool_name="close_browser_tab",
+                arguments={},
+                label="close_browser_tab(active)",
+            )
+
+        m = _CLOSE_TAB_IN_BROWSER_RE.match(cleaned)
+        if m:
+            target = _normalize_target_part(m.group(1))
+            args = {"target": target} if target else {}
+            return FastPathMatch(
+                tool_name="close_browser_tab",
+                arguments=args,
+                label=f"close_browser_tab({target or 'active'})",
+            )
+
+        m = _CLOSE_TARGET_TAB_RE.match(cleaned)
+        if m:
+            part1 = m.group(1).strip().strip('"').strip("'")
+            part2 = m.group(2) or ""
+            if part1.lower() in {"the", "active", "current", "this"}:
+                part1 = ""
+            else:
+                part1 = _normalize_target_part(part1)
+            part2_norm = _normalize_target_part(part2)
+            target = " ".join(p for p in (part1, part2_norm) if p).strip()
+            args = {"target": target} if target else {}
+            return FastPathMatch(
+                tool_name="close_browser_tab",
+                arguments=args,
+                label=f"close_browser_tab({target or 'active'})",
+            )
+
+        return None
+
     def _match_browser_profile_or_site(self, cleaned: str) -> FastPathMatch | None:
         def _has_forbidden_parts(*parts: str) -> bool:
             combined = " ".join(parts)
             return bool(
                 _BLOCKED_VERBS_RE.search(combined)
                 or re.search(r"[,;&\n]|\bthen\b|\balso\b|\baur\b|\bfir\b", combined, re.IGNORECASE)
+            )
+
+        # 0. "open <browser> in guest mode" / "open <browser> guest"
+        m = _BROWSER_GUEST_RE.match(cleaned)
+        if m:
+            browser = _canonical_browser(m.group(1))
+            return FastPathMatch(
+                tool_name="open_in_browser",
+                arguments={"browser": browser, "profile": "guest"},
+                label=f"open_in_browser({browser}, guest)",
             )
 
         # 1. "open <site> in <browser> with <name> profile"

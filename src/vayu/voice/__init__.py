@@ -18,9 +18,13 @@ from vayu.voice.session import (
     parse_spoken_confirmation,
     poll_windows_barge_in_key,
 )
-from vayu.voice.stt import FasterWhisperSTT, TranscriptionResult
+from vayu.voice.stt import FasterWhisperSTT, TranscriptionResult, normalize_transcript
 from vayu.voice.tts import PiperTTS
-from vayu.voice.wakeword import WakeWordDetector
+from vayu.voice.wakeword import (
+    VayuKeywordWakeDetector,
+    WakeWordDetector,
+    extract_wake_command,
+)
 
 __all__ = [
     "AudioDeviceInfo",
@@ -29,13 +33,16 @@ __all__ = [
     "PiperTTS",
     "SAMPLE_RATE",
     "TranscriptionResult",
+    "VayuKeywordWakeDetector",
     "VoiceSession",
     "VoiceTurnSummary",
     "WakeWordDetector",
     "compute_rms",
+    "extract_wake_command",
     "generate_chime_pcm",
     "is_standby_phrase",
     "list_audio_devices",
+    "normalize_transcript",
     "parse_spoken_confirmation",
     "play_chime",
     "poll_windows_barge_in_key",

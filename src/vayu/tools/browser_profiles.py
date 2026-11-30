@@ -1,4 +1,4 @@
-"""Native Windows browser profile discovery and `--profile-directory` launching."""
+"""Native Windows browser profile discovery, creation, Guest mode, and launching."""
 
 from __future__ import annotations
 
@@ -64,6 +64,8 @@ _LOCAL_URL_SHORTHANDS: dict[str, str] = {
     "twitter": "https://x.com",
 }
 
+_GUEST_ALIASES = frozenset({"guest", "guest mode", "guest profile"})
+
 
 def normalize_browser_name(browser: str) -> str:
     """Normalize browser aliases to `'chrome'`, `'brave'`, or `'edge'`."""
@@ -97,33 +99,55 @@ def discover_browser_profiles(
     *,
     local_state_path: Path | None = None,
 ) -> list[dict[str, str]]:
-    """Parse Chromium `Local State` JSON into discovered profile metadata dicts."""
+    """Parse Chromium `Local State` JSON (and `Profile */Preferences` fallback) into profile dicts."""
     path = local_state_path or get_local_state_path(browser)
-    if not path.is_file():
-        return []
+    by_dir: dict[str, dict[str, str]] = {}
 
-    try:
-        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, json.JSONDecodeError):
-        return []
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            info_cache = (data.get("profile") or {}).get("info_cache") or {}
+            if isinstance(info_cache, dict):
+                for directory, info in info_cache.items():
+                    if not isinstance(info, dict):
+                        continue
+                    by_dir[str(directory)] = {
+                        "directory": str(directory),
+                        "name": str(info.get("name") or directory),
+                        "gaia_name": str(info.get("gaia_name") or ""),
+                        "user_name": str(info.get("user_name") or ""),
+                    }
+        except (OSError, json.JSONDecodeError):
+            pass
 
-    info_cache = (data.get("profile") or {}).get("info_cache") or {}
-    if not isinstance(info_cache, dict):
-        return []
+    # Also detect newly created Profile N folders that contain Preferences before Chromium writes Local State
+    user_data_dir = path.parent
+    if user_data_dir.is_dir():
+        try:
+            for sub in user_data_dir.iterdir():
+                if not sub.is_dir():
+                    continue
+                if sub.name != "Default" and not sub.name.startswith("Profile "):
+                    continue
+                if sub.name in by_dir:
+                    continue
+                prefs_file = sub / "Preferences"
+                if prefs_file.is_file():
+                    try:
+                        prefs = json.loads(prefs_file.read_text(encoding="utf-8", errors="replace"))
+                        prof_name = str(((prefs.get("profile") or {}).get("name")) or sub.name)
+                    except (OSError, json.JSONDecodeError):
+                        prof_name = sub.name
+                    by_dir[sub.name] = {
+                        "directory": sub.name,
+                        "name": prof_name,
+                        "gaia_name": "",
+                        "user_name": "",
+                    }
+        except OSError:
+            pass
 
-    profiles: list[dict[str, str]] = []
-    for directory, info in info_cache.items():
-        if not isinstance(info, dict):
-            continue
-        profiles.append(
-            {
-                "directory": str(directory),
-                "name": str(info.get("name") or directory),
-                "gaia_name": str(info.get("gaia_name") or ""),
-                "user_name": str(info.get("user_name") or ""),
-            }
-        )
-
+    profiles = list(by_dir.values())
     profiles.sort(key=_profile_sort_key)
     return profiles
 
@@ -152,20 +176,17 @@ def resolve_profile_directory(
 
     q = cleaned.lower()
 
-    # 1. Exact match on display name, gaia_name, user_name, or directory
     for entry in candidates:
         for field in ("name", "gaia_name", "user_name", "directory"):
             if entry.get(field, "").strip().lower() == q:
                 return entry
 
-    # 2. Prefix match (e.g. "bhanu" -> "Bhanu Singh")
     for entry in candidates:
         for field in ("name", "gaia_name", "user_name", "directory"):
             val = entry.get(field, "").strip().lower()
             if val.startswith(q):
                 return entry
 
-    # 3. Substring match
     for entry in candidates:
         for field in ("name", "gaia_name", "user_name", "directory"):
             val = entry.get(field, "").strip().lower()
@@ -210,10 +231,13 @@ def build_browser_launch_args(
     *,
     url: str = "",
     profile_directory: str = "",
+    guest: bool = False,
 ) -> list[str]:
-    """Construct safe `subprocess.Popen` argv list with optional `--profile-directory` and URL."""
+    """Construct safe `subprocess.Popen` argv list with `--guest` or `--profile-directory` and URL."""
     argv = [executable]
-    if profile_directory:
+    if guest:
+        argv.append("--guest")
+    elif profile_directory:
         argv.append(f"--profile-directory={profile_directory}")
     if url:
         argv.append(url)
@@ -240,7 +264,7 @@ def list_browser_profiles(browser: str = "chrome") -> str:
 
 
 def open_in_browser(browser: str, url: str = "", profile: str = "") -> str:
-    """Launch Chrome, Brave, or Edge natively with optional `--profile-directory` and URL."""
+    """Launch Chrome, Brave, or Edge natively with optional Guest mode, `--profile-directory`, and URL."""
     try:
         canonical = normalize_browser_name(browser)
     except ValueError as exc:
@@ -250,10 +274,29 @@ def open_in_browser(browser: str, url: str = "", profile: str = "") -> str:
     if executable is None:
         return f"Error: {canonical.title()} executable not found on this machine."
 
+    try:
+        normalized_url = _normalize_optional_url(url)
+    except ValueError as exc:
+        return f"Error: {exc}"
+
+    cleaned_profile = " ".join(profile.strip().split())
+    if cleaned_profile.lower() in _GUEST_ALIASES:
+        argv = build_browser_launch_args(executable, url=normalized_url, guest=True)
+        subprocess.Popen(
+            argv,
+            shell=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        msg = f"Opened {canonical} in Guest mode"
+        if normalized_url:
+            msg += f" at {normalized_url}"
+        return msg + "."
+
     resolved_profile: dict[str, str] | None = None
-    if profile.strip():
+    if cleaned_profile:
         profiles = discover_browser_profiles(canonical)
-        resolved_profile = resolve_profile_directory(canonical, profile, profiles=profiles)
+        resolved_profile = resolve_profile_directory(canonical, cleaned_profile, profiles=profiles)
         if resolved_profile is None:
             if profiles:
                 available = ", ".join(f"{p['name']} ({p['directory']})" for p in profiles)
@@ -262,11 +305,6 @@ def open_in_browser(browser: str, url: str = "", profile: str = "") -> str:
                     f"Available profiles: {available}."
                 )
             return f"Error: No profiles discovered for {canonical} to match '{profile}'."
-
-    try:
-        normalized_url = _normalize_optional_url(url)
-    except ValueError as exc:
-        return f"Error: {exc}"
 
     profile_dir = resolved_profile["directory"] if resolved_profile is not None else ""
     argv = build_browser_launch_args(
@@ -287,3 +325,71 @@ def open_in_browser(browser: str, url: str = "", profile: str = "") -> str:
     if normalized_url:
         parts.append(f"at {normalized_url}")
     return " ".join(parts) + "."
+
+
+def create_browser_profile(
+    browser: str,
+    profile_name: str,
+    open_now: bool = True,
+) -> str:
+    """Create a new persistent profile directory (`Profile N`) for Chrome, Brave, or Edge."""
+    try:
+        canonical = normalize_browser_name(browser)
+    except ValueError as exc:
+        return f"Error: {exc}"
+
+    cleaned_name = " ".join(profile_name.strip().split())
+    if not cleaned_name:
+        return "Error: profile_name cannot be empty."
+
+    if cleaned_name.lower() in _GUEST_ALIASES:
+        if open_now:
+            launch_msg = open_in_browser(canonical, profile="guest")
+            return f"Guest mode is built into {canonical.title()}. {launch_msg}"
+        return f"Guest mode is built into {canonical.title()}; use profile='guest' to launch it."
+
+    local_state_path = get_local_state_path(canonical)
+    user_data_dir = local_state_path.parent
+    existing = discover_browser_profiles(canonical, local_state_path=local_state_path)
+
+    for entry in existing:
+        if entry["name"].strip().lower() == cleaned_name.lower():
+            if open_now:
+                launch_msg = open_in_browser(canonical, profile=entry["directory"])
+                return f"Profile '{entry['name']}' already exists ({entry['directory']}). {launch_msg}"
+            return f"Profile '{entry['name']}' already exists at {entry['directory']}."
+
+    used_dirs = {entry["directory"] for entry in existing}
+    if user_data_dir.is_dir():
+        for sub in user_data_dir.iterdir():
+            if sub.is_dir():
+                used_dirs.add(sub.name)
+
+    next_num = 1
+    while f"Profile {next_num}" in used_dirs:
+        next_num += 1
+    next_dir = f"Profile {next_num}"
+
+    profile_folder = user_data_dir / next_dir
+    profile_folder.mkdir(parents=True, exist_ok=True)
+    prefs_path = profile_folder / "Preferences"
+    prefs_payload = {"profile": {"name": cleaned_name}}
+    prefs_path.write_text(json.dumps(prefs_payload, indent=2), encoding="utf-8")
+
+    if open_now:
+        executable = find_browser_executable(canonical)
+        if executable is None:
+            return (
+                f"Created {canonical} profile '{cleaned_name}' ({next_dir}), "
+                f"but {canonical.title()} executable was not found to launch."
+            )
+        argv = build_browser_launch_args(executable, profile_directory=next_dir)
+        subprocess.Popen(
+            argv,
+            shell=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return f"Created and opened {canonical} profile '{cleaned_name}' ({next_dir})."
+
+    return f"Created {canonical} profile '{cleaned_name}' ({next_dir})."

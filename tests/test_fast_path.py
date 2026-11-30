@@ -108,6 +108,36 @@ from vayu.core.fast_path import FastPathRouter
         ("scroll down", "browser_control", {"action": "scroll_down"}),
         ("scroll up", "browser_control", {"action": "scroll_up"}),
         ("close browser", "browser_control", {"action": "close"}),
+        (
+            "open chrome in guest mode",
+            "open_in_browser",
+            {"browser": "chrome", "profile": "guest"},
+        ),
+        (
+            "open brave guest",
+            "open_in_browser",
+            {"browser": "brave", "profile": "guest"},
+        ),
+        (
+            "close whatsapp tab",
+            "close_browser_tab",
+            {"target": "whatsapp"},
+        ),
+        (
+            "close tab in brave",
+            "close_browser_tab",
+            {"target": "brave"},
+        ),
+        (
+            "close active tab",
+            "close_browser_tab",
+            {},
+        ),
+        (
+            "close youtube tab in brave browser",
+            "close_browser_tab",
+            {"target": "youtube brave"},
+        ),
     ],
 )
 def test_fast_path_matches_single_intent_commands(
@@ -147,6 +177,7 @@ def test_fast_path_matches_single_intent_commands(
         "search youtube for c++ and python",
         "open chrome and open youtube",
         "play lofi on youtube and explain",
+        "close whatsapp tab and open youtube",
         "also open github",
         "",
         "   ",

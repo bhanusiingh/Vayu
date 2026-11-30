@@ -8,6 +8,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -20,7 +21,7 @@ from vayu.core.types import AgentEvent
 from vayu.voice.audio import compute_rms, play_chime, record_utterance
 from vayu.voice.stt import FasterWhisperSTT, TranscriptionResult
 from vayu.voice.tts import PiperTTS
-from vayu.voice.wakeword import WakeWordDetector
+from vayu.voice.wakeword import VayuKeywordWakeDetector, WakeWordDetector
 
 _STANDBY_PHRASES = {
     "thanks vayu",
@@ -148,7 +149,7 @@ class VoiceSession:
         settings: Settings | None = None,
         stt: FasterWhisperSTT | None = None,
         tts: PiperTTS | None = None,
-        wakeword: WakeWordDetector | None = None,
+        wakeword: WakeWordDetector | VayuKeywordWakeDetector | None = None,
         console: Console | None = None,
         record_fn: Callable[..., np.ndarray] | None = None,
         play_chime_fn: Callable[..., None] | None = None,
@@ -159,6 +160,11 @@ class VoiceSession:
         self.settings = settings or get_settings()
         self.console = console or Console()
 
+        self.record_fn = record_fn or record_utterance
+        self.play_chime_fn = play_chime_fn or play_chime
+        self.key_poll_fn = key_poll_fn or poll_windows_barge_in_key
+        self.mic_barge_in_probe = mic_barge_in_probe
+
         self.stt = stt or FasterWhisperSTT(
             model_size=self.settings.STT_MODEL_SIZE,
             cpu_threads=self.settings.STT_CPU_THREADS,
@@ -168,15 +174,23 @@ class VoiceSession:
             speed=self.settings.TTS_SPEED,
             models_dir=self.settings.MODELS_DIR,
         )
-        self.wakeword = wakeword or WakeWordDetector(
-            custom_model_path=self.settings.WAKE_WORD_MODEL_PATH,
-            threshold=self.settings.WAKE_WORD_THRESHOLD,
-        )
-
-        self.record_fn = record_fn or record_utterance
-        self.play_chime_fn = play_chime_fn or play_chime
-        self.key_poll_fn = key_poll_fn or poll_windows_barge_in_key
-        self.mic_barge_in_probe = mic_barge_in_probe
+        if wakeword is not None:
+            self.wakeword = wakeword
+        else:
+            custom_path = Path(self.settings.WAKE_WORD_MODEL_PATH)
+            engine = self.settings.WAKE_WORD_ENGINE.strip().lower()
+            if engine == "openwakeword" or custom_path.is_file():
+                self.wakeword = WakeWordDetector(
+                    custom_model_path=custom_path,
+                    threshold=self.settings.WAKE_WORD_THRESHOLD,
+                )
+            else:
+                self.wakeword = VayuKeywordWakeDetector(
+                    self.stt,
+                    wake_word_name=self.settings.WAKE_WORD_NAME,
+                    vad_threshold=self.settings.WAKE_WORD_THRESHOLD,
+                    record_fn=self.record_fn,
+                )
 
     def start(self, *, load_wakeword: bool = True) -> None:
         """Warm up CPU STT, Piper TTS (including silent ONNX pass), and optional wake-word."""
@@ -335,7 +349,7 @@ class VoiceSession:
         *,
         think: bool | None = None,
     ) -> VoiceTurnSummary:
-        """Transcribe recorded audio, execute VayuAgent, and stream sentences to TTS."""
+        """Transcribe recorded audio and execute a voice assistant turn."""
         transcription: TranscriptionResult = self.stt.transcribe(audio_int16_16k)
         user_text = transcription.text.strip()
         if not user_text:
@@ -346,17 +360,35 @@ class VoiceSession:
             )
 
         self.console.print(f"\n[bold green]You (voice)>[/] {user_text}")
-        if is_standby_phrase(user_text):
+        return self.process_text_command(
+            user_text,
+            think=think,
+            stt_ms=transcription.latency_ms,
+        )
+
+    def process_text_command(
+        self,
+        user_text: str,
+        *,
+        think: bool | None = None,
+        stt_ms: float = 0.0,
+    ) -> VoiceTurnSummary:
+        """Execute `VayuAgent` for an already-transcribed command and speak via Piper TTS."""
+        cleaned = user_text.strip()
+        if not cleaned:
+            return VoiceTurnSummary(transcript="", response_text="", stt_ms=stt_ms)
+
+        if is_standby_phrase(cleaned):
             self.play_chime_fn("done")
             return VoiceTurnSummary(
-                transcript=user_text,
+                transcript=cleaned,
                 response_text="",
-                stt_ms=transcription.latency_ms,
+                stt_ms=stt_ms,
                 requested_standby=True,
             )
 
         events = self.agent.run_turn(
-            user_text=user_text,
+            user_text=cleaned,
             think=think,
             confirm_callback=self.confirm_via_voice,
         )
@@ -372,9 +404,9 @@ class VoiceSession:
         ) = self.stream_agent_with_tts(events, render_text=True)
 
         summary = VoiceTurnSummary(
-            transcript=user_text,
+            transcript=cleaned,
             response_text=response_text,
-            stt_ms=transcription.latency_ms,
+            stt_ms=stt_ms,
             llm_ttft_ms=llm_ttft_ms,
             tts_synth_ms=tts_synth_ms,
             tts_first_audio_ms=tts_first_ms,
@@ -389,6 +421,8 @@ class VoiceSession:
     def confirm_via_voice(self, tool_name: str, tool_args: dict[str, Any]) -> bool:
         """Speak confirmation prompt for dangerous tools and listen for spoken yes/no."""
         is_delete = tool_name == "delete_path"
+        is_whatsapp = tool_name == "send_whatsapp_message"
+        is_strict = is_delete or is_whatsapp
         if is_delete:
             from vayu.tools.filesystem import precheck_delete_path
 
@@ -402,6 +436,20 @@ class VoiceSession:
                 f"Hold on. Should I move {resolved.name} inside {parent_label} "
                 "to the Recycle Bin? Say 'yes confirm' to proceed, or 'no' to cancel."
             )
+        elif is_whatsapp:
+            contact = str(tool_args.get("contact", "")).strip() or "this contact"
+            message = str(tool_args.get("message", "")).strip()
+            send_flag = bool(tool_args.get("send", True))
+            if send_flag:
+                prompt_text = (
+                    f"Should I send the WhatsApp message to {contact}: {message}? "
+                    "Say 'yes confirm' to send, or 'no' to cancel."
+                )
+            else:
+                prompt_text = (
+                    f"Should I draft the WhatsApp message to {contact}: {message}? "
+                    "Say 'yes confirm' to continue, or 'no' to cancel."
+                )
         else:
             target = tool_args.get("path") or tool_args.get("file_path") or tool_args
             prompt_text = f"Please confirm: should I run {tool_name} on {target}? Say yes or no."
@@ -419,14 +467,14 @@ class VoiceSession:
         if audio.size > 0:
             res = self.stt.transcribe(audio)
             self.console.print(f"[dim]Heard confirmation: {res.text!r}[/]")
-            parsed = parse_spoken_confirmation(res.text, strict_delete=is_delete)
+            parsed = parse_spoken_confirmation(res.text, strict_delete=is_strict)
             if parsed is not None:
                 return parsed
-            if is_delete:
+            if is_strict:
                 return False
 
-        # Safe fallback to keyboard for non-delete or empty mic when running interactively
-        if not is_delete and sys.stdin is not None and sys.stdin.isatty():
+        # Safe fallback to keyboard for non-strict tools when running interactively
+        if not is_strict and sys.stdin is not None and sys.stdin.isatty():
             try:
                 ans = self.console.input("[yellow]Confirm [y/N]: [/]")
                 return ans.strip().lower() in ("y", "yes")
@@ -436,7 +484,13 @@ class VoiceSession:
 
     def run_hands_free(self, *, stop_event: threading.Event | None = None) -> None:
         """Run Wake-Word standby -> active follow-up conversation loop."""
-        self.start(load_wakeword=True)
+        try:
+            self.start(load_wakeword=True)
+        except KeyboardInterrupt:
+            self.tts.stop()
+            self.console.print("\n[dim]Exiting hands-free voice mode.[/]")
+            return
+
         if not self.settings.WAKE_WORD_ENABLED or self.wakeword.degraded:
             self.console.print(
                 "[yellow]Switching to Push-to-Talk mode since wake word is disabled/degraded.[/]"
@@ -458,11 +512,32 @@ class VoiceSession:
                 if detected is None:
                     break
 
-                self.play_chime_fn("wake")
-                self.console.print(f"[bold cyan]Wake word detected ({detected}) — listening...[/]")
+                if isinstance(detected, tuple):
+                    wake_label, inline_command = detected
+                else:
+                    wake_label, inline_command = str(detected), ""
+
+                inline_command = inline_command.strip()
+                if inline_command:
+                    self.console.print(
+                        f"[bold cyan]Wake word detected ({wake_label}) -> executing command[/]"
+                    )
+                    self.console.print(f"\n[bold green]You (voice)>[/] {inline_command}")
+                    summary = self.process_text_command(inline_command)
+                    if summary.requested_standby:
+                        self.console.print("[dim]Standing by for wake word.[/]")
+                        continue
+                    if self.settings.VOICE_FOLLOWUP_SECONDS <= 0:
+                        continue
+                    first_turn = False
+                else:
+                    self.play_chime_fn("wake")
+                    self.console.print(
+                        f"[bold cyan]Wake word detected ({wake_label}) — listening...[/]"
+                    )
+                    first_turn = True
 
                 # Active follow-up conversation window
-                first_turn = True
                 while stop_event is None or not stop_event.is_set():
                     wait_sec = 5.0 if first_turn else self.settings.VOICE_FOLLOWUP_SECONDS
                     audio = self.record_fn(

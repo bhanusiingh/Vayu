@@ -76,6 +76,7 @@ def search_web(query: str, engine: str = "google") -> str:
 
 
 from vayu.tools.browser_profiles import (  # noqa: E402
+    create_browser_profile,
     discover_browser_profiles,
     list_browser_profiles,
     open_in_browser,
@@ -85,6 +86,7 @@ from vayu.tools.browser_profiles import (  # noqa: E402
 __all__ = [
     "SEARCH_ENGINE_URLS",
     "WEBSITE_SHORTHANDS",
+    "create_browser_profile",
     "discover_browser_profiles",
     "list_browser_profiles",
     "normalize_website_url",

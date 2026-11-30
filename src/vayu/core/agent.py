@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import Callable, Iterator
 from typing import Any
@@ -15,6 +16,27 @@ from vayu.vision.capture import CapturedImage, VisionSource, capture_by_mode
 from vayu.vision.router import VisionRouter
 
 ConfirmCallback = Callable[[str, dict[str, Any]], bool]
+
+_SIDE_EFFECT_TOOLS = frozenset(
+    {
+        "open_in_browser",
+        "open_app",
+        "open_website",
+        "create_browser_profile",
+        "write_clipboard",
+        "send_whatsapp_message",
+        "close_browser_tab",
+        "create_and_write_file",
+        "append_to_file",
+        "delete_path",
+        "open_folder",
+        "play_youtube_video",
+    }
+)
+_DUPLICATE_SKIP_MSG = (
+    "[Duplicate call skipped] Already executed earlier in this turn. "
+    "Do not call again; give your final response to the user now."
+)
 
 
 class VayuAgent:
@@ -126,6 +148,9 @@ class VayuAgent:
         ollama_tools = self.registry.to_ollama_tools() or None
         last_metrics: TurnMetrics | None = None
         had_pending_tools = False
+        executed_calls: set[tuple[str, str]] = set()
+        executed_side_effects: set[str] = set()
+        browser_control_not_open = False
 
         for iteration in range(self.max_iterations):
             if iteration == 0:
@@ -160,9 +185,48 @@ class VayuAgent:
                 break
 
             had_pending_tools = True
+            executed_this_iter = 0
+            redundant_side_effect_hit = False
+
             for tc in turn_tool_calls:
                 tool_name = str(tc.get("name", ""))
                 tool_args = dict(tc.get("arguments") or {})
+                call_key = (tool_name, json.dumps(tool_args, sort_keys=True, default=str))
+
+                if call_key in executed_calls:
+                    self.brain.add_message(
+                        Message(role="tool", tool_name=tool_name, content=_DUPLICATE_SKIP_MSG)
+                    )
+                    if tool_name in _SIDE_EFFECT_TOOLS:
+                        redundant_side_effect_hit = True
+                    continue
+
+                if browser_control_not_open and tool_name in ("open_in_browser", "browser_control"):
+                    loop_msg = (
+                        "[Loop prevented] Vayu Playwright browser is not currently open. "
+                        "Explain this to the user directly."
+                    )
+                    self.brain.add_message(
+                        Message(role="tool", tool_name=tool_name, content=loop_msg)
+                    )
+                    redundant_side_effect_hit = True
+                    continue
+
+                if iteration > 0 and tool_name in (
+                    "open_in_browser",
+                    "open_app",
+                    "open_website",
+                    "send_whatsapp_message",
+                    "write_clipboard",
+                ) and tool_name in executed_side_effects:
+                    self.brain.add_message(
+                        Message(role="tool", tool_name=tool_name, content=_DUPLICATE_SKIP_MSG)
+                    )
+                    redundant_side_effect_hit = True
+                    continue
+
+                executed_calls.add(call_key)
+                executed_this_iter += 1
 
                 yield AgentEvent(
                     type="tool_start",
@@ -187,7 +251,19 @@ class VayuAgent:
                     Message(role="tool", tool_name=tool_name, content=tool_output)
                 )
 
-        # If max_iterations finished right after tool calls, ask the model for a final wrap-up
+                if tool_name in _SIDE_EFFECT_TOOLS and result.success:
+                    executed_side_effects.add(tool_name)
+                if tool_name == "browser_control" and (
+                    "not currently open" in tool_output.lower()
+                    or "no active vayu browser" in tool_output.lower()
+                ):
+                    browser_control_not_open = True
+
+            if executed_this_iter == 0 or redundant_side_effect_hit:
+                # Immediately exit tool loop and force one final text-only completion
+                break
+
+        # Wrap up with final text-only completion when loop stopped after tool calls
         if had_pending_tools:
             for event in self.brain.continue_stream(tools=None, think=think):
                 if event.type == "thinking":

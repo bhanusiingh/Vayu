@@ -219,3 +219,135 @@ def test_agent_confirmation_accept_and_reject(
     assert res_accept is not None
     assert res_accept.success is True
     trash_mock.assert_called_once_with(str(target.resolve()))
+
+
+def test_agent_stops_duplicate_side_effect_tool_calls_without_looping() -> None:
+    call_count = 0
+
+    def _mock_open_in_browser(browser: str, url: str = "", profile: str = "") -> str:
+        nonlocal call_count
+        call_count += 1
+        return f"Opened {browser} at {url}."
+
+    registry = build_default_registry()
+    registry.register(
+        name="open_in_browser",
+        description="Test override",
+        parameters={
+            "type": "object",
+            "properties": {
+                "browser": {"type": "string"},
+                "url": {"type": "string"},
+                "profile": {"type": "string"},
+            },
+            "required": ["browser"],
+        },
+        handler=_mock_open_in_browser,
+    )
+
+    mock_client = MagicMock()
+    mock_client.chat.side_effect = [
+        # Iteration 1: model calls open_in_browser once
+        iter(
+            [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {"function": {"name": "open_in_browser", "arguments": {"browser": "brave", "url": "whatsapp"}}}
+                        ],
+                    },
+                    "done": False,
+                },
+                {"message": {"role": "assistant", "content": ""}, "done": True, "eval_count": 4, "eval_duration": 40_000_000},
+            ]
+        ),
+        # Iteration 2: model attempts identical duplicate call again
+        iter(
+            [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {"function": {"name": "open_in_browser", "arguments": {"browser": "brave", "url": "whatsapp"}}}
+                        ],
+                    },
+                    "done": False,
+                },
+                {"message": {"role": "assistant", "content": ""}, "done": True, "eval_count": 4, "eval_duration": 40_000_000},
+            ]
+        ),
+        # Final fallback text-only response (tools=None)
+        iter(
+            [
+                {"message": {"role": "assistant", "content": "Opened WhatsApp in Brave."}, "done": False},
+                {"message": {"role": "assistant", "content": ""}, "done": True, "eval_count": 4, "eval_duration": 40_000_000},
+            ]
+        ),
+    ]
+
+    brain = VayuBrain(settings=_make_settings(), client=mock_client)
+    agent = VayuAgent(brain=brain, registry=registry)
+    events = list(agent.run_turn("can you please open whatsapp in brave for me"))
+
+    assert call_count == 1
+    final_text = "".join(e.text for e in events if e.type == "content")
+    assert "Opened WhatsApp in Brave" in final_text
+    # Ensure final fallback call was forced without tools
+    assert mock_client.chat.call_args_list[-1].kwargs.get("tools") is None
+
+
+def test_agent_stops_browser_control_not_open_loop() -> None:
+    mock_client = MagicMock()
+    mock_client.chat.side_effect = [
+        # Step 1: calls browser_control(close) when Playwright browser isn't open
+        iter(
+            [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {"function": {"name": "browser_control", "arguments": {"action": "close"}}}
+                        ],
+                    },
+                    "done": False,
+                },
+                {"message": {"role": "assistant", "content": ""}, "done": True, "eval_count": 3, "eval_duration": 30_000_000},
+            ]
+        ),
+        # Step 2: attempts browser_control again (or another action)
+        iter(
+            [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {"function": {"name": "browser_control", "arguments": {"action": "pause"}}}
+                        ],
+                    },
+                    "done": False,
+                },
+                {"message": {"role": "assistant", "content": ""}, "done": True, "eval_count": 3, "eval_duration": 30_000_000},
+            ]
+        ),
+        # Step 3: text-only fallback
+        iter(
+            [
+                {"message": {"role": "assistant", "content": "Vayu's controlled browser isn't open."}, "done": False},
+                {"message": {"role": "assistant", "content": ""}, "done": True, "eval_count": 4, "eval_duration": 40_000_000},
+            ]
+        ),
+    ]
+
+    brain = VayuBrain(settings=_make_settings(), client=mock_client)
+    agent = VayuAgent(brain=brain, registry=build_default_registry())
+    events = list(agent.run_turn("please check and handle playback"))
+
+    tool_results = [e for e in events if e.type == "tool_result"]
+    assert len(tool_results) == 1
+    assert "not currently open" in (tool_results[0].tool_result.output or "").lower()
+    assert mock_client.chat.call_args_list[-1].kwargs.get("tools") is None

@@ -116,3 +116,47 @@ def test_list_browser_profiles_handles_missing_browser(tmp_path: Path, monkeypat
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     msg = browser_profiles.list_browser_profiles("brave")
     assert "No profiles found for brave" in msg
+
+
+def test_open_in_browser_guest_mode_launches_with_guest_flag(
+    mock_chrome_local_state: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launched: list[list[str]] = []
+    monkeypatch.setattr(browser_profiles, "find_browser_executable", lambda b: f"C:\\Mock\\{b}.exe")
+    monkeypatch.setattr(
+        browser_profiles.subprocess,
+        "Popen",
+        lambda argv, **kwargs: launched.append(argv),
+    )
+
+    msg = browser_profiles.open_in_browser("chrome", profile="guest")
+    assert "Guest mode" in msg
+    assert launched == [["C:\\Mock\\chrome.exe", "--guest"]]
+
+
+def test_create_browser_profile_registers_local_state_and_opens_browser(
+    mock_chrome_local_state: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launched: list[list[str]] = []
+    monkeypatch.setattr(browser_profiles, "find_browser_executable", lambda b: f"C:\\Mock\\{b}.exe")
+    monkeypatch.setattr(
+        browser_profiles.subprocess,
+        "Popen",
+        lambda argv, **kwargs: launched.append(argv),
+    )
+
+    msg = browser_profiles.create_browser_profile("chrome", "WorkVayu", open_now=True)
+    assert "WorkVayu" in msg
+    assert "Profile 3" in msg
+
+    pref_path = mock_chrome_local_state.parent / "Profile 3" / "Preferences"
+    assert pref_path.is_file()
+    pref_json = json.loads(pref_path.read_text(encoding="utf-8"))
+    assert pref_json["profile"]["name"] == "WorkVayu"
+
+    discovered = browser_profiles.discover_browser_profiles("chrome")
+    assert any(p["directory"] == "Profile 3" and p["name"] == "WorkVayu" for p in discovered)
+    assert browser_profiles.resolve_profile_directory("chrome", "WorkVayu")["directory"] == "Profile 3"
+    assert launched == [["C:\\Mock\\chrome.exe", "--profile-directory=Profile 3"]]
