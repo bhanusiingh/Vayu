@@ -77,7 +77,7 @@ def _render_startup_panel(
     grid.add_row("Tools & Router:", f"[cyan]{tool_count} tools + <50ms Fast-Path[/]")
     grid.add_row(
         "Commands:",
-        "[dim]/deep | /think on|off | /voice | /ptt | /speak on|off | /devices | /tools | /browser-close | /vram | /clear | /exit[/]",
+        "[dim]/deep | /screen | /window | /cam | /think on|off | /voice | /ptt | /speak on|off | /devices | /tools | /browser-close | /vram | /clear | /exit[/]",
     )
 
     console.print(Panel(grid, title="[bold cyan]Vayu — Local Desktop AI[/]", border_style="cyan"))
@@ -188,6 +188,7 @@ def _stream_agent_turn(
     user_text: str,
     *,
     think: bool,
+    vision_mode: str | None = None,
     voice_session: VoiceSession | None = None,
     speak_enabled: bool = False,
 ) -> AgentEvent | None:
@@ -199,7 +200,12 @@ def _stream_agent_turn(
             return _prompt_tool_confirmation(console, name, args)
 
         def _capture_events():
-            for ev in agent.run_turn(user_text=user_text, think=think, confirm_callback=_confirm):
+            for ev in agent.run_turn(
+                user_text=user_text,
+                vision_mode=vision_mode,  # type: ignore[arg-type]
+                think=think,
+                confirm_callback=_confirm,
+            ):
                 events_list.append(ev)
                 yield ev
 
@@ -211,12 +217,20 @@ def _stream_agent_turn(
     done_event: AgentEvent | None = None
     fast_icon = _safe_glyph(console, "⚡", "[FAST]")
     tool_icon = _safe_glyph(console, "🔧", "[TOOL]")
+    vision_icon = _safe_glyph(console, "👁️", "[VISION]")
 
     def _confirm(name: str, args: dict[str, Any]) -> bool:
         return _prompt_tool_confirmation(console, name, args)
 
-    for event in agent.run_turn(user_text=user_text, think=think, confirm_callback=_confirm):
-        if event.type == "fast_path":
+    for event in agent.run_turn(
+        user_text=user_text,
+        vision_mode=vision_mode,  # type: ignore[arg-type]
+        think=think,
+        confirm_callback=_confirm,
+    ):
+        if event.type == "vision_capture":
+            console.print(f"[dim]{vision_icon} {event.text}[/]", highlight=False)
+        elif event.type == "fast_path":
             ms = event.latency_ms if event.latency_ms is not None else 0.0
             console.print(
                 f"[dim]{fast_icon} Fast-Path: {event.tool_name} ({ms:.1f}ms)[/]",
@@ -467,19 +481,35 @@ def main(argv: list[str] | None = None) -> int:
                         state_str = "ON" if default_think else "OFF"
                         console.print(f"[cyan]Usage: /think on|off (currently: {state_str})[/]")
                     continue
-                if cmd_lower == "/deep":
+                if cmd_lower in ("/screen", "/window", "/cam"):
+                    vision_map = {
+                        "/screen": ("screen", "Describe what is on my screen and help if you see an error."),
+                        "/window": ("window", "Describe this active window and help with anything shown."),
+                        "/cam": ("webcam", "Describe what you see through the camera."),
+                    }
+                    turn_vision_mode, default_prompt = vision_map[cmd_lower]
+                    if cmd_lower == "/window":
+                        import time
+
+                        time.sleep(0.25)
+                    prompt = arg_stripped or default_prompt
+                elif cmd_lower == "/deep":
                     if not arg_stripped:
                         console.print("[yellow]Usage: /deep <prompt>[/]")
                         continue
                     prompt = arg_stripped
                     turn_think = True
+                    turn_vision_mode = None
                 else:
                     console.print(
                         "[yellow]Unknown command.[/] Available: "
-                        "/deep <prompt>, /think on|off, /voice, /ptt, /speak on|off, "
+                        "/deep <prompt>, /screen [q], /window [q], /cam [q], "
+                        "/think on|off, /voice, /ptt, /speak on|off, "
                         "/devices, /tools, /browser-close, /vram, /clear, /exit"
                     )
                     continue
+            else:
+                turn_vision_mode = None
 
             try:
                 done_event = _stream_agent_turn(
@@ -487,6 +517,7 @@ def main(argv: list[str] | None = None) -> int:
                     agent,
                     prompt,
                     think=turn_think,
+                    vision_mode=turn_vision_mode,
                     voice_session=voice_session,
                     speak_enabled=speak_enabled,
                 )

@@ -106,7 +106,15 @@ class ToolExecutionResult(BaseModel):
 class AgentEvent(BaseModel):
     """High-level event emitted by `VayuAgent.run_turn`."""
 
-    type: Literal["fast_path", "thinking", "content", "tool_start", "tool_result", "done"]
+    type: Literal[
+        "fast_path",
+        "vision_capture",
+        "thinking",
+        "content",
+        "tool_start",
+        "tool_result",
+        "done",
+    ]
     text: str = ""
     tool_name: str | None = None
     tool_args: dict[str, Any] | None = None
@@ -114,3 +122,4 @@ class AgentEvent(BaseModel):
     latency_ms: float | None = None
     metrics: TurnMetrics | None = None
     used_fast_path: bool = False
+    vision_source: str | None = None

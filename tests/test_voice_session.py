@@ -156,7 +156,9 @@ def test_voice_session_streams_first_sentence_early_and_skips_code_blocks() -> N
     ("spoken_reply", "expected_deleted"),
     [
         ("yes confirm", True),
+        ("yes maybe i think", False),
         ("nahi cancel", False),
+        ("", False),
     ],
 )
 def test_voice_session_spoken_confirmation_for_delete_path(
@@ -221,11 +223,65 @@ def test_voice_session_spoken_confirmation_for_delete_path(
 
     try:
         session.process_audio(_dummy_audio())
-        assert any("Please confirm: should I run delete_path" in s for s in fake_voice.spoken)
+        assert any("move old.txt inside Desktop to the Recycle Bin" in s for s in fake_voice.spoken)
         if expected_deleted:
             trash_mock.assert_called_once_with(str(target.resolve()))
         else:
             trash_mock.assert_not_called()
+    finally:
+        tts.shutdown()
+
+
+def test_voice_session_never_prompts_for_blocked_system_delete() -> None:
+    mock_client = MagicMock()
+    mock_client.chat.side_effect = [
+        iter(
+            [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {"function": {"name": "delete_path", "arguments": {"path": r"C:\Windows\notepad.exe"}}}
+                        ],
+                    },
+                    "done": False,
+                },
+                {"message": {"role": "assistant", "content": ""}, "done": True, "eval_count": 4, "eval_duration": 40_000_000},
+            ]
+        ),
+        iter(
+            [
+                {"message": {"role": "assistant", "content": "That path is protected."}, "done": False},
+                {"message": {"role": "assistant", "content": ""}, "done": True, "eval_count": 4, "eval_duration": 40_000_000},
+            ]
+        ),
+    ]
+
+    brain = VayuBrain(settings=_make_settings(), client=mock_client)
+    agent = VayuAgent(brain=brain, registry=build_default_registry())
+
+    fake_stt = MagicMock(spec=FasterWhisperSTT)
+    fake_stt.transcribe.return_value = TranscriptionResult(
+        text="delete C Windows notepad exe", language="en", latency_ms=35.0, duration_sec=1.0
+    )
+
+    fake_voice = _FakeVoice()
+    tts = PiperTTS(voice=fake_voice, output_stream_factory=lambda **kw: _DummyStream(**kw))
+    session = VoiceSession(
+        agent=agent,
+        settings=_make_settings(),
+        stt=fake_stt,
+        tts=tts,
+        record_fn=lambda **kw: _dummy_audio(),
+        play_chime_fn=lambda *a, **kw: None,
+        key_poll_fn=lambda: None,
+    )
+
+    try:
+        summary = session.process_audio(_dummy_audio())
+        assert not any("Recycle Bin" in s for s in fake_voice.spoken)
+        assert summary.response_text == "That path is protected."
     finally:
         tts.shutdown()
 

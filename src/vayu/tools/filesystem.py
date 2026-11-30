@@ -1,4 +1,4 @@
-"""Safe Windows 11 filesystem tools with alias resolution and system-path guards."""
+"""Safe Windows 11 filesystem tools with alias resolution and hardened safety shield."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 
 from send2trash import send2trash
+
+from vayu.tools.safety import is_protected_write_path, validate_safe_to_delete
 
 
 def get_folder_aliases() -> dict[str, Path]:
@@ -23,44 +25,13 @@ def get_folder_aliases() -> dict[str, Path]:
     }
 
 
-def _protected_windows_roots() -> tuple[Path, ...]:
-    roots = [
-        Path(os.environ.get("SystemRoot", r"C:\Windows")),
-        Path(r"C:\Windows"),
-        Path(r"C:\Program Files"),
-        Path(r"C:\Program Files (x86)"),
-        Path(r"C:\ProgramData"),
-    ]
-    return tuple(r.resolve(strict=False) for r in roots)
-
-
-def _is_relative_case_insensitive(path: Path, parent: Path) -> bool:
-    norm_path = os.path.normcase(str(path.resolve(strict=False)))
-    norm_parent = os.path.normcase(str(parent.resolve(strict=False)))
-    try:
-        return Path(norm_path).is_relative_to(Path(norm_parent))
-    except ValueError:
-        return False
-
-
 def is_protected_path(target: Path) -> bool:
-    """Return True if `target` falls inside protected Windows system directories."""
-    resolved = target.resolve(strict=False)
-    for root in _protected_windows_roots():
-        if _is_relative_case_insensitive(resolved, root):
-            return True
-    return False
-
-
-def _is_unsafe_delete_root(target: Path) -> bool:
-    """Block deleting drive roots or the user's home directory root."""
-    resolved = target.resolve(strict=False)
-    norm_target = os.path.normcase(str(resolved))
-    if resolved.anchor and norm_target == os.path.normcase(resolved.anchor):
+    """Return True if `target` is protected against write/delete operations."""
+    blocked_write, _ = is_protected_write_path(target)
+    if blocked_write:
         return True
-    if norm_target == os.path.normcase(str(Path.home().resolve(strict=False))):
-        return True
-    return is_protected_path(resolved)
+    safe_del, _ = validate_safe_to_delete(target)
+    return not safe_del
 
 
 def resolve_user_path(raw_path: str) -> Path:
@@ -86,6 +57,23 @@ def resolve_user_path(raw_path: str) -> Path:
         return alias_target.resolve(strict=False)
 
     return Path(cleaned).expanduser().resolve(strict=False)
+
+
+def precheck_delete_path(raw_path: str) -> tuple[bool, Path | None, str]:
+    """Resolve and validate `raw_path` against the deletion shield BEFORE confirmation."""
+    try:
+        resolved = resolve_user_path(raw_path)
+    except ValueError as exc:
+        return False, None, f"Error: {exc}"
+
+    safe, reason = validate_safe_to_delete(resolved)
+    if not safe:
+        return False, resolved, reason
+
+    if not resolved.exists():
+        return False, resolved, f"Error: Path does not exist: {resolved}"
+
+    return True, resolved, ""
 
 
 def open_folder(folder_path: str) -> str:
@@ -148,8 +136,9 @@ def create_and_write_file(file_path: str, content: str, overwrite: bool = False)
     except ValueError as exc:
         return f"Error: {exc}"
 
-    if is_protected_path(resolved):
-        return f"Blocked: Cannot write to protected Windows system path '{resolved}'."
+    blocked, reason = is_protected_write_path(resolved)
+    if blocked:
+        return f"Blocked: Cannot write to {reason}"
 
     if resolved.exists():
         if resolved.is_dir():
@@ -174,8 +163,9 @@ def append_to_file(file_path: str, content: str) -> str:
     except ValueError as exc:
         return f"Error: {exc}"
 
-    if is_protected_path(resolved):
-        return f"Blocked: Cannot append to protected Windows system path '{resolved}'."
+    blocked, reason = is_protected_write_path(resolved)
+    if blocked:
+        return f"Blocked: Cannot append to {reason}"
     if resolved.exists() and resolved.is_dir():
         return f"Error: Target path is a directory: {resolved}"
 
@@ -207,17 +197,10 @@ def read_file(file_path: str, max_chars: int = 8000) -> str:
 
 
 def delete_path(path: str) -> str:
-    """Move a file or directory safely to the Windows Recycle Bin using `send2trash`."""
-    try:
-        resolved = resolve_user_path(path)
-    except ValueError as exc:
-        return f"Error: {exc}"
-
-    if _is_unsafe_delete_root(resolved):
-        return f"Blocked: Cannot delete protected system or root path '{resolved}'."
-
-    if not resolved.exists():
-        return f"Error: Path does not exist: {resolved}"
+    """Move a non-system file or folder safely to the Windows Recycle Bin using `send2trash`."""
+    ok, resolved, reason = precheck_delete_path(path)
+    if not ok or resolved is None:
+        return reason
 
     send2trash(str(resolved))
     return f"Moved to Recycle Bin: {resolved}"

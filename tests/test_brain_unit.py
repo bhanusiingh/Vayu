@@ -100,7 +100,8 @@ def test_chat_stream_deep_think_and_vision_images() -> None:
     call_kwargs = mock_client.chat.call_args.kwargs
     assert call_kwargs["think"] is True
     assert call_kwargs["messages"][1]["images"] == ["ZmFrZV9iYXNlNjQ="]
-    assert brain.history[0].images == ["ZmFrZV9iYXNlNjQ="]
+    assert brain.history[0].images is None
+    assert "Visual context:" in brain.history[0].content
     assert brain.history[1].thinking == "Checking screen..."
 
 

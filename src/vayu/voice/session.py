@@ -86,11 +86,29 @@ def is_standby_phrase(text: str) -> bool:
     return _normalize_phrase(text) in _STANDBY_PHRASES
 
 
-def parse_spoken_confirmation(text: str) -> bool | None:
-    """Interpret spoken yes/no confirmation; returns True, False, or None if unclear."""
+def parse_spoken_confirmation(
+    text: str,
+    *,
+    strict_delete: bool = False,
+) -> bool | None:
+    """Interpret spoken confirmation; strict_delete requires unambiguous phrases."""
     norm = _normalize_phrase(text)
     if not norm:
-        return None
+        return False if strict_delete else None
+
+    if strict_delete:
+        if norm in (
+            "yes confirm",
+            "yes delete",
+            "haan confirm",
+            "haan delete",
+            "confirm delete",
+            "yes",
+            "confirm",
+        ):
+            return True
+        return False
+
     if norm in ("kar do", "theek hai", "haan kar do"):
         return True
     words = set(norm.split())
@@ -222,7 +240,10 @@ class VoiceSession:
         started_thinking = False
 
         for event in events:
-            if event.type == "fast_path":
+            if event.type == "vision_capture":
+                if render_text:
+                    self.console.print(f"[dim][VISION] {event.text}[/]", highlight=False)
+            elif event.type == "fast_path":
                 used_fast_path = True
                 fast_path_ms = event.latency_ms
                 if render_text:
@@ -367,9 +388,25 @@ class VoiceSession:
 
     def confirm_via_voice(self, tool_name: str, tool_args: dict[str, Any]) -> bool:
         """Speak confirmation prompt for dangerous tools and listen for spoken yes/no."""
+        is_delete = tool_name == "delete_path"
+        if is_delete:
+            from vayu.tools.filesystem import precheck_delete_path
+
+            raw_target = str(tool_args.get("path", ""))
+            ok, resolved, reason = precheck_delete_path(raw_target)
+            if not ok or resolved is None:
+                self.console.print(f"[red][Blocked][/] {reason}")
+                return False
+            parent_label = resolved.parent.name or str(resolved.parent)
+            prompt_text = (
+                f"Hold on. Should I move {resolved.name} inside {parent_label} "
+                "to the Recycle Bin? Say 'yes confirm' to proceed, or 'no' to cancel."
+            )
+        else:
+            target = tool_args.get("path") or tool_args.get("file_path") or tool_args
+            prompt_text = f"Please confirm: should I run {tool_name} on {target}? Say yes or no."
+
         self.tts.wait_until_done(timeout=5.0)
-        target = tool_args.get("path") or tool_args.get("file_path") or tool_args
-        prompt_text = f"Please confirm: should I run {tool_name} on {target}? Say yes or no."
         self.console.print(f"[yellow][Voice Confirm][/] {prompt_text}")
         self.tts.speak_async(prompt_text)
         self._wait_for_playback_with_barge_in()
@@ -382,12 +419,14 @@ class VoiceSession:
         if audio.size > 0:
             res = self.stt.transcribe(audio)
             self.console.print(f"[dim]Heard confirmation: {res.text!r}[/]")
-            parsed = parse_spoken_confirmation(res.text)
+            parsed = parse_spoken_confirmation(res.text, strict_delete=is_delete)
             if parsed is not None:
                 return parsed
+            if is_delete:
+                return False
 
-        # Safe fallback to keyboard if running interactively
-        if sys.stdin is not None and sys.stdin.isatty():
+        # Safe fallback to keyboard for non-delete or empty mic when running interactively
+        if not is_delete and sys.stdin is not None and sys.stdin.isatty():
             try:
                 ans = self.console.input("[yellow]Confirm [y/N]: [/]")
                 return ans.strip().lower() in ("y", "yes")

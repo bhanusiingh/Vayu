@@ -1,0 +1,92 @@
+"""Deterministic VisionIntent router detecting screen, active window, and webcam requests."""
+
+from __future__ import annotations
+
+import re
+
+from vayu.vision.capture import VisionSource
+
+_NEGATIVE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^\s*(?:open|launch|start|close)\s+.*(?:settings|folder|directory|app)\b", re.IGNORECASE),
+    re.compile(r"\b(?:screenshot\s+folder|screenshots\s+folder|camera\s+app|record\s+screen)\b", re.IGNORECASE),
+    re.compile(r"\b(?:take|save|capture)\s+(?:a\s+)?screenshot\b", re.IGNORECASE),
+    re.compile(r"\b(?:how\s+does|what\s+is)\s+screen\s+resolution\b", re.IGNORECASE),
+    re.compile(r"\b(?:screen\s+brightness|screen\s+recorder|screen\s+saver)\b", re.IGNORECASE),
+)
+
+_WEBCAM_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:look|see|check|watch|view|show|dekho|dekh|batao)\b.*\b(?:camera|webcam|cam)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:camera|webcam|cam)\b.*\b(?:look|see|dekho|dekh|holding|front|pe|se|me|mein|show|what|who)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:what\s+am\s+i\s+holding|who\s+is\s+in\s+front|mujhe\s+dekho|meri\s+shakl)\b",
+        re.IGNORECASE,
+    ),
+)
+
+_WINDOW_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:look\s+at|check|read|see|fix|debug|explain|inspect|dekho)\b.*\b(?:this|current|active|focused)\s+(?:window|app|tab|editor|code|ide|terminal)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:this|current|active|focused)\s+(?:window|app|tab|editor|ide|terminal)\b.*\b(?:what|error|bug|issue|kya|dekho|read|fix|check)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:is\s+window\s+(?:me|mein)\s+kya\s+hai|read\s+this\s+code|fix\s+this\s+error\s+in\s+my\s+editor)\b",
+        re.IGNORECASE,
+    ),
+)
+
+_SCREEN_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:look\s+at|check|read|see|fix|debug|explain|describe|analyze|dekho|padho|batao)\b.*\b(?:my\s+)?screen\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:what(?:'s|\s+is)|whats|kya)\b.*\bon\s+(?:my\s+)?screen\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:my\s+)?screen\b.*\b(?:what|whats|what's|error|bug|kya|hai|dekho|pe|par|showing|visible)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:meri\s+screen\s+dekho|screen\s+(?:pe|par)\s+kya\s+hai)\b",
+        re.IGNORECASE,
+    ),
+)
+
+
+class VisionRouter:
+    """Lightweight deterministic detector for screen, active-window, and webcam vision intents."""
+
+    def detect(self, user_text: str) -> VisionSource | None:
+        """Return `'screen'`, `'window'`, `'webcam'`, or `None` if no visual capture is needed."""
+        cleaned = " ".join(user_text.strip().split())
+        if not cleaned:
+            return None
+
+        for neg in _NEGATIVE_PATTERNS:
+            if neg.search(cleaned):
+                return None
+
+        for pat in _WEBCAM_PATTERNS:
+            if pat.search(cleaned):
+                return "webcam"
+
+        for pat in _WINDOW_PATTERNS:
+            if pat.search(cleaned):
+                return "window"
+
+        for pat in _SCREEN_PATTERNS:
+            if pat.search(cleaned):
+                return "screen"
+
+        return None

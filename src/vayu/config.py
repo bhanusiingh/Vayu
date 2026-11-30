@@ -122,6 +122,24 @@ class Settings(BaseSettings):
         description="Default navigation timeout in milliseconds for Playwright.",
     )
 
+    # Phase 5: Multimodal Vision settings
+    VISION_MAX_WIDTH: int = Field(
+        default=1280,
+        ge=320,
+        description="Maximum pixel width for screen/window captures sent to qwen3.5:4b.",
+    )
+    VISION_JPEG_QUALITY: int = Field(
+        default=85,
+        ge=30,
+        le=100,
+        description="JPEG compression quality for vision captures.",
+    )
+    VISION_WEBCAM_INDEX: int = Field(
+        default=0,
+        ge=0,
+        description="Default OpenCV webcam index.",
+    )
+
 
 def get_settings() -> Settings:
     """Create a fresh Settings instance from the current environment."""

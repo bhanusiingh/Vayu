@@ -223,6 +223,8 @@ class VayuBrain:
         images: list[str] | None = None,
         tools: list[dict[str, Any]] | None = None,
         think: bool | None = None,
+        *,
+        visual_note: str | None = None,
     ) -> Iterator[StreamEvent]:
         """Stream a chat turn synchronously, yielding structured `StreamEvent` items."""
         user_msg, chat_kwargs = self._prepare_chat_call(
@@ -231,7 +233,7 @@ class VayuBrain:
             tools=tools,
             think=think,
         )
-        yield from self._run_sync_stream(chat_kwargs, user_msg=user_msg)
+        yield from self._run_sync_stream(chat_kwargs, user_msg=user_msg, visual_note=visual_note)
 
     def continue_stream(
         self,
@@ -253,6 +255,8 @@ class VayuBrain:
         images: list[str] | None = None,
         tools: list[dict[str, Any]] | None = None,
         think: bool | None = None,
+        *,
+        visual_note: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """Stream a chat turn asynchronously, yielding structured `StreamEvent` items."""
         user_msg, chat_kwargs = self._prepare_chat_call(
@@ -261,7 +265,9 @@ class VayuBrain:
             tools=tools,
             think=think,
         )
-        async for event in self._run_async_stream(chat_kwargs, user_msg=user_msg):
+        async for event in self._run_async_stream(
+            chat_kwargs, user_msg=user_msg, visual_note=visual_note
+        ):
             yield event
 
     async def acontinue_stream(
@@ -284,6 +290,7 @@ class VayuBrain:
         chat_kwargs: dict[str, Any],
         *,
         user_msg: Message | None,
+        visual_note: str | None = None,
     ) -> Iterator[StreamEvent]:
         acc = _TurnAccumulator(start_time=time.perf_counter())
         stream = self.client.chat(**chat_kwargs)
@@ -291,7 +298,7 @@ class VayuBrain:
             for event in acc.process_chunk(chunk):
                 yield event
 
-        self._commit_turn(user_msg, acc.build_assistant_message())
+        self._commit_turn(user_msg, acc.build_assistant_message(), visual_note=visual_note)
         yield acc.build_done_event()
 
     async def _run_async_stream(
@@ -299,6 +306,7 @@ class VayuBrain:
         chat_kwargs: dict[str, Any],
         *,
         user_msg: Message | None,
+        visual_note: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
         acc = _TurnAccumulator(start_time=time.perf_counter())
         stream = await self.async_client.chat(**chat_kwargs)
@@ -306,7 +314,7 @@ class VayuBrain:
             for event in acc.process_chunk(chunk):
                 yield event
 
-        self._commit_turn(user_msg, acc.build_assistant_message())
+        self._commit_turn(user_msg, acc.build_assistant_message(), visual_note=visual_note)
         yield acc.build_done_event()
 
     def _prepare_chat_call(
@@ -342,8 +350,23 @@ class VayuBrain:
 
         return user_msg, chat_kwargs
 
-    def _commit_turn(self, user_msg: Message | None, assistant_msg: Message) -> None:
+    def _commit_turn(
+        self,
+        user_msg: Message | None,
+        assistant_msg: Message,
+        *,
+        visual_note: str | None = None,
+    ) -> None:
         if user_msg is not None:
+            if user_msg.images:
+                # Strip heavy base64 images from retained history to keep RAM & prompt_eval fast
+                note = visual_note or "[Visual context: image attached and analyzed in this turn]"
+                combined_content = f"{user_msg.content}\n{note}".strip()
+                user_msg = Message(
+                    role="user",
+                    content=combined_content,
+                    images=None,
+                )
             self.history.append(user_msg)
         self.history.append(assistant_msg)
         self._trim_history()

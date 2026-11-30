@@ -27,6 +27,7 @@ from vayu.tools.system import (
     write_clipboard,
 )
 from vayu.tools.web_reader import fetch_webpage_text, web_search_snippets
+from vayu.vision.capture import save_screenshot
 
 
 def build_default_registry(
@@ -410,6 +411,35 @@ def build_default_registry(
             "required": ["text"],
         },
         handler=write_clipboard,
+    )
+
+    def _take_screenshot(file_path: str = "", mode: str = "screen") -> str:
+        return save_screenshot(
+            file_path=file_path,
+            mode=mode,
+            max_width=cfg.VISION_MAX_WIDTH,
+            quality=cfg.VISION_JPEG_QUALITY,
+        )
+
+    registry.register(
+        name="take_screenshot",
+        description="Capture a screenshot of the screen or active window and save it to disk (defaults to desktop).",
+        parameters={
+            "type": "object",
+            "properties": {
+                "file_path": {
+                    "type": "string",
+                    "description": "Optional destination path or alias (e.g. 'desktop/shot.jpg').",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["screen", "window"],
+                    "description": "Capture 'screen' or active 'window' (default: 'screen').",
+                },
+            },
+            "required": [],
+        },
+        handler=_take_screenshot,
     )
 
     return registry

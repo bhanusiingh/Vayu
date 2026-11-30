@@ -1,4 +1,4 @@
-"""Multi-step tool-calling Agent Orchestrator backed by Fast-Path and VayuBrain."""
+"""Multi-step tool-calling Agent Orchestrator backed by Fast-Path, Vision, and VayuBrain."""
 
 from __future__ import annotations
 
@@ -9,13 +9,16 @@ from typing import Any
 from vayu.core.brain import VayuBrain
 from vayu.core.fast_path import FastPathRouter
 from vayu.core.types import AgentEvent, Message, ToolExecutionResult, TurnMetrics
+from vayu.tools.filesystem import precheck_delete_path
 from vayu.tools.registry import ToolRegistry
+from vayu.vision.capture import CapturedImage, VisionSource, capture_by_mode
+from vayu.vision.router import VisionRouter
 
 ConfirmCallback = Callable[[str, dict[str, Any]], bool]
 
 
 class VayuAgent:
-    """Orchestrates Fast-Path routing, multi-step tool loops, and safety confirmations."""
+    """Orchestrates Vision capture, Fast-Path routing, multi-step tool loops, and safety confirmations."""
 
     def __init__(
         self,
@@ -23,23 +26,70 @@ class VayuAgent:
         registry: ToolRegistry,
         fast_path: FastPathRouter | None = None,
         *,
+        vision_router: VisionRouter | None = None,
+        capture_fn: Callable[[VisionSource], CapturedImage] | None = None,
         max_iterations: int = 6,
     ) -> None:
         self.brain = brain
         self.registry = registry
         self.fast_path = fast_path or FastPathRouter()
+        self.vision_router = vision_router or VisionRouter()
+        self._capture_fn = capture_fn
         self.max_iterations = max(1, max_iterations)
+
+    def _capture_for_mode(self, mode: VisionSource) -> CapturedImage:
+        if self._capture_fn is not None:
+            return self._capture_fn(mode)
+        settings = self.brain.settings
+        return capture_by_mode(
+            mode,
+            max_width=settings.VISION_MAX_WIDTH,
+            quality=settings.VISION_JPEG_QUALITY,
+            camera_index=settings.VISION_WEBCAM_INDEX,
+        )
 
     def run_turn(
         self,
         user_text: str,
         *,
         images: list[str] | None = None,
+        vision_mode: VisionSource | None = None,
         think: bool | None = None,
         confirm_callback: ConfirmCallback | None = None,
     ) -> Iterator[AgentEvent]:
-        """Run a full user turn through Fast-Path or the multi-step LLM tool loop."""
+        """Run a full user turn through Vision capture, Fast-Path, or the multi-step LLM loop."""
         turn_start = time.perf_counter()
+        visual_note: str | None = None
+
+        if images is None:
+            detected_mode = vision_mode or self.vision_router.detect(user_text)
+            if detected_mode is not None:
+                try:
+                    captured = self._capture_for_mode(detected_mode)
+                except Exception as exc:
+                    msg = f"Visual capture unavailable ({detected_mode}): {exc}"
+                    yield AgentEvent(type="content", text=msg)
+                    yield AgentEvent(
+                        type="done",
+                        latency_ms=round((time.perf_counter() - turn_start) * 1000.0, 2),
+                    )
+                    return
+
+                images = [captured.base64_jpeg]
+                visual_note = (
+                    f"[Visual context: {captured.source} capture "
+                    f"({captured.width}x{captured.height}) of '{captured.label}']"
+                )
+                yield AgentEvent(
+                    type="vision_capture",
+                    text=(
+                        f"Captured {captured.source} "
+                        f"({captured.width}x{captured.height}, {captured.size_kb:.1f} KB, "
+                        f"{captured.capture_ms:.0f}ms)"
+                    ),
+                    latency_ms=captured.capture_ms,
+                    vision_source=captured.source,
+                )
 
         # Skip fast-path when images are attached or /deep explicit reasoning is forced
         if not images and think is not True:
@@ -78,19 +128,21 @@ class VayuAgent:
         had_pending_tools = False
 
         for iteration in range(self.max_iterations):
-            stream = (
-                self.brain.chat_stream(
-                    user_text=user_text,
-                    images=images,
+            if iteration == 0:
+                chat_kwargs: dict[str, Any] = {
+                    "user_text": user_text,
+                    "images": images,
+                    "tools": ollama_tools,
+                    "think": think,
+                }
+                if visual_note is not None:
+                    chat_kwargs["visual_note"] = visual_note
+                stream = self.brain.chat_stream(**chat_kwargs)
+            else:
+                stream = self.brain.continue_stream(
                     tools=ollama_tools,
                     think=think,
                 )
-                if iteration == 0
-                else self.brain.continue_stream(
-                    tools=ollama_tools,
-                    think=think,
-                )
-            )
 
             turn_tool_calls: list[dict[str, Any]] = []
             for event in stream:
@@ -160,6 +212,17 @@ class VayuAgent:
         tool_args: dict[str, Any],
         confirm_callback: ConfirmCallback | None,
     ) -> ToolExecutionResult:
+        # Enforce hardened deletion shield BEFORE asking the user for confirmation
+        if tool_name == "delete_path":
+            ok, _resolved, reason = precheck_delete_path(str(tool_args.get("path", "")))
+            if not ok:
+                return ToolExecutionResult(
+                    tool_name=tool_name,
+                    success=False,
+                    output=reason,
+                    error=reason,
+                )
+
         if self.registry.requires_confirmation(tool_name):
             allowed = confirm_callback(tool_name, tool_args) if confirm_callback is not None else False
             if not allowed:
