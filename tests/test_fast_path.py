@@ -55,6 +55,59 @@ from vayu.core.fast_path import FastPathRouter
         ("time kya hua", "get_current_time", {}),
         ("battery status", "get_system_info", {}),
         ("system stats", "get_system_info", {}),
+        # Phase 4: Native browser + profile + media Fast-Path commands
+        (
+            "open youtube in brave",
+            "open_in_browser",
+            {"browser": "brave", "url": "youtube"},
+        ),
+        (
+            "open github in chrome",
+            "open_in_browser",
+            {"browser": "chrome", "url": "github"},
+        ),
+        (
+            "open chrome and select Bhanu profile",
+            "open_in_browser",
+            {"browser": "chrome", "profile": "Bhanu"},
+        ),
+        (
+            "open chrome and selec Bhanu profile",
+            "open_in_browser",
+            {"browser": "chrome", "profile": "Bhanu"},
+        ),
+        (
+            "open chrome bhanu profile",
+            "open_in_browser",
+            {"browser": "chrome", "profile": "bhanu"},
+        ),
+        (
+            "open Bhanu profile in chrome",
+            "open_in_browser",
+            {"browser": "chrome", "profile": "Bhanu"},
+        ),
+        (
+            "open youtube in brave with ZenStreet profile",
+            "open_in_browser",
+            {"browser": "brave", "url": "youtube", "profile": "ZenStreet"},
+        ),
+        (
+            "play lofi on youtube",
+            "play_youtube_video",
+            {"query": "lofi"},
+        ),
+        (
+            "youtube par lofi beats chalao",
+            "play_youtube_video",
+            {"query": "lofi beats"},
+        ),
+        ("pause video", "browser_control", {"action": "pause"}),
+        ("resume video", "browser_control", {"action": "play"}),
+        ("mute video", "browser_control", {"action": "mute"}),
+        ("fullscreen", "browser_control", {"action": "fullscreen"}),
+        ("scroll down", "browser_control", {"action": "scroll_down"}),
+        ("scroll up", "browser_control", {"action": "scroll_up"}),
+        ("close browser", "browser_control", {"action": "close"}),
     ],
 )
 def test_fast_path_matches_single_intent_commands(
@@ -92,6 +145,8 @@ def test_fast_path_matches_single_intent_commands(
         "code dijkstra algorithm",
         "open notes.txt",
         "search youtube for c++ and python",
+        "open chrome and open youtube",
+        "play lofi on youtube and explain",
         "also open github",
         "",
         "   ",

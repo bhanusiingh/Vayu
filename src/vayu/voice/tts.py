@@ -85,6 +85,7 @@ class PiperTTS:
                 config_path=config_path,
                 use_cuda=False,
             )
+            self._warmup_synthesis()
             self.available = True
             self.fallback_reason = None
             self._ensure_worker()
@@ -94,6 +95,16 @@ class PiperTTS:
             self.fallback_reason = f"Piper TTS unavailable ({exc}); continuing in silent/text mode."
             _LOGGER.warning(self.fallback_reason)
             return False
+
+    def _warmup_synthesis(self) -> None:
+        """Run a silent 1-word warm pass so espeak-ng and ONNXRuntime are hot before turn 1."""
+        if self._voice is None:
+            return
+        from piper import SynthesisConfig
+
+        syn_cfg = SynthesisConfig(length_scale=1.0 / self.speed)
+        for _ in self._voice.synthesize("ok", syn_config=syn_cfg):
+            pass
 
     def set_first_audio_callback(self, callback: Callable[[float], None] | None) -> None:
         """Register a one-shot callback invoked with `time.perf_counter()` on first audio write."""

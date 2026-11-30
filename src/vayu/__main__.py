@@ -77,7 +77,7 @@ def _render_startup_panel(
     grid.add_row("Tools & Router:", f"[cyan]{tool_count} tools + <50ms Fast-Path[/]")
     grid.add_row(
         "Commands:",
-        "[dim]/deep | /think on|off | /voice | /ptt | /speak on|off | /devices | /tools | /vram | /clear | /exit[/]",
+        "[dim]/deep | /think on|off | /voice | /ptt | /speak on|off | /devices | /tools | /browser-close | /vram | /clear | /exit[/]",
     )
 
     console.print(Panel(grid, title="[bold cyan]Vayu — Local Desktop AI[/]", border_style="cyan"))
@@ -326,7 +326,8 @@ def main(argv: list[str] | None = None) -> int:
     console = Console()
     settings = get_settings()
     brain = VayuBrain(settings=settings)
-    registry = build_default_registry()
+    registry = build_default_registry(settings)
+    browser_controller = getattr(registry, "browser_controller", None)
     agent = VayuAgent(brain=brain, registry=registry, fast_path=FastPathRouter())
     default_think = settings.DEFAULT_THINK
     speak_enabled = False
@@ -400,6 +401,13 @@ def main(argv: list[str] | None = None) -> int:
                 if cmd_lower == "/tools":
                     _render_tools_table(console, registry)
                     continue
+                if cmd_lower == "/browser-close":
+                    if browser_controller is not None:
+                        msg = browser_controller.control("close")
+                        console.print(f"[cyan]{msg}[/]")
+                    else:
+                        console.print("[dim]No browser controller registered.[/]")
+                    continue
                 if cmd_lower == "/devices":
                     _render_audio_devices(console)
                     continue
@@ -468,7 +476,8 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     console.print(
                         "[yellow]Unknown command.[/] Available: "
-                        "/deep <prompt>, /think on|off, /voice, /ptt, /speak on|off, /devices, /tools, /vram, /clear, /exit"
+                        "/deep <prompt>, /think on|off, /voice, /ptt, /speak on|off, "
+                        "/devices, /tools, /browser-close, /vram, /clear, /exit"
                     )
                     continue
 
@@ -497,6 +506,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 _print_turn_footer(console, done_event, live_residency)
     finally:
+        if browser_controller is not None:
+            browser_controller.close()
         if voice_session is not None:
             voice_session.tts.shutdown()
 

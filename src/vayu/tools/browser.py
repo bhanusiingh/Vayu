@@ -73,3 +73,23 @@ def search_web(query: str, engine: str = "google") -> str:
     target_url = template.format(query=quote_plus(cleaned_query))
     webbrowser.open(target_url)
     return f"Searched {engine_key} for: {cleaned_query}"
+
+
+from vayu.tools.browser_profiles import (  # noqa: E402
+    discover_browser_profiles,
+    list_browser_profiles,
+    open_in_browser,
+    resolve_profile_directory,
+)
+
+__all__ = [
+    "SEARCH_ENGINE_URLS",
+    "WEBSITE_SHORTHANDS",
+    "discover_browser_profiles",
+    "list_browser_profiles",
+    "normalize_website_url",
+    "open_in_browser",
+    "open_website",
+    "resolve_profile_directory",
+    "search_web",
+]

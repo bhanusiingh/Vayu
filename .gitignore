@@ -27,6 +27,9 @@ htmlcov/
 # Local downloaded voice / wakeword model binaries
 models/
 
+# Persistent Playwright browser session profile
+.vayu_browser_profile/
+
 # IDE & OS
 .vscode/
 .idea/

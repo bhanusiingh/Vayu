@@ -111,6 +111,7 @@ class VoiceTurnSummary:
     response_text: str
     stt_ms: float = 0.0
     llm_ttft_ms: float = 0.0
+    tts_synth_ms: float = 0.0
     tts_first_audio_ms: float = 0.0
     used_fast_path: bool = False
     fast_path_ms: float | None = None
@@ -159,6 +160,10 @@ class VoiceSession:
         self.key_poll_fn = key_poll_fn or poll_windows_barge_in_key
         self.mic_barge_in_probe = mic_barge_in_probe
 
+    def start(self, *, load_wakeword: bool = True) -> None:
+        """Warm up CPU STT, Piper TTS (including silent ONNX pass), and optional wake-word."""
+        self.preload(load_wakeword=load_wakeword)
+
     def preload(self, *, load_wakeword: bool = True) -> None:
         """Warm up CPU voice models once so turns have minimal first-utterance lag."""
         with self.console.status(
@@ -186,7 +191,7 @@ class VoiceSession:
         events: Iterable[AgentEvent],
         *,
         render_text: bool = True,
-    ) -> tuple[str, float, float | None, bool, float, int, bool]:
+    ) -> tuple[str, float, float | None, bool, float, float, int, bool]:
         """Bridge an `AgentEvent` stream into `SentenceBuffer` and `PiperTTS` in real time."""
         sentence_buf = SentenceBuffer()
         full_parts: list[str] = []
@@ -196,12 +201,20 @@ class VoiceSession:
         used_fast_path = False
 
         turn_start = time.perf_counter()
+        first_dispatch_at: float | None = None
         first_audio_at: float | None = None
 
         def _on_first_audio(ts: float) -> None:
             nonlocal first_audio_at
             if first_audio_at is None:
                 first_audio_at = ts
+
+        def _dispatch_sentence(sentence: str) -> None:
+            nonlocal first_dispatch_at, sentences_queued
+            if first_dispatch_at is None:
+                first_dispatch_at = time.perf_counter()
+            self.tts.speak_async(sentence)
+            sentences_queued += 1
 
         self.tts.set_first_audio_callback(_on_first_audio)
 
@@ -252,8 +265,7 @@ class VoiceSession:
                     self.console.file.flush()
 
                 for sentence in sentence_buf.feed(event.text):
-                    self.tts.speak_async(sentence)
-                    sentences_queued += 1
+                    _dispatch_sentence(sentence)
             elif event.type == "done":
                 if event.metrics is not None:
                     llm_ttft_ms = event.metrics.ttft_ms
@@ -265,20 +277,23 @@ class VoiceSession:
             self.console.print()
 
         for tail in sentence_buf.flush():
-            self.tts.speak_async(tail)
-            sentences_queued += 1
+            _dispatch_sentence(tail)
 
         full_text = "".join(full_parts)
         if sentences_queued == 0 and full_text.strip():
             fallback = split_for_speech(full_text)
             if fallback:
-                self.tts.speak_async(fallback)
-                sentences_queued += 1
+                _dispatch_sentence(fallback)
 
         interrupted = self._wait_for_playback_with_barge_in()
         tts_first_ms = (
             round(max(0.0, (first_audio_at - turn_start) * 1000.0), 2)
             if first_audio_at is not None
+            else 0.0
+        )
+        tts_synth_ms = (
+            round(max(0.0, (first_audio_at - first_dispatch_at) * 1000.0), 2)
+            if (first_audio_at is not None and first_dispatch_at is not None)
             else 0.0
         )
 
@@ -287,6 +302,7 @@ class VoiceSession:
             llm_ttft_ms,
             fast_path_ms,
             used_fast_path,
+            tts_synth_ms,
             tts_first_ms,
             sentences_queued,
             interrupted,
@@ -328,6 +344,7 @@ class VoiceSession:
             llm_ttft_ms,
             fast_path_ms,
             used_fast_path,
+            tts_synth_ms,
             tts_first_ms,
             sentences_spoken,
             interrupted,
@@ -338,6 +355,7 @@ class VoiceSession:
             response_text=response_text,
             stt_ms=transcription.latency_ms,
             llm_ttft_ms=llm_ttft_ms,
+            tts_synth_ms=tts_synth_ms,
             tts_first_audio_ms=tts_first_ms,
             used_fast_path=used_fast_path,
             fast_path_ms=fast_path_ms,
@@ -379,7 +397,7 @@ class VoiceSession:
 
     def run_hands_free(self, *, stop_event: threading.Event | None = None) -> None:
         """Run Wake-Word standby -> active follow-up conversation loop."""
-        self.preload(load_wakeword=True)
+        self.start(load_wakeword=True)
         if not self.settings.WAKE_WORD_ENABLED or self.wakeword.degraded:
             self.console.print(
                 "[yellow]Switching to Push-to-Talk mode since wake word is disabled/degraded.[/]"
@@ -435,7 +453,7 @@ class VoiceSession:
 
     def run_push_to_talk(self, *, stop_event: threading.Event | None = None) -> None:
         """Run interactive Push-to-Talk voice loop (`Enter` to speak, `q` to quit)."""
-        self.preload(load_wakeword=False)
+        self.start(load_wakeword=False)
         self.console.print(
             "[cyan]Push-to-Talk voice mode active.[/] "
             "Press [bold]Enter[/] to speak, [bold]Esc/Space[/] during reply to barge-in, or [bold]q[/] to exit."
@@ -536,10 +554,10 @@ class VoiceSession:
             fp_ms = summary.fast_path_ms or 0.0
             self.console.print(
                 f"[dim]STT: {summary.stt_ms:.0f}ms | Fast-Path: {fp_ms:.1f}ms | "
-                f"TTS First Audio: {summary.tts_first_audio_ms:.0f}ms[/]"
+                f"TTS Synth: {summary.tts_synth_ms:.0f}ms (First Audio: {summary.tts_first_audio_ms:.0f}ms)[/]"
             )
         else:
             self.console.print(
                 f"[dim]STT: {summary.stt_ms:.0f}ms | LLM TTFT: {summary.llm_ttft_ms:.0f}ms | "
-                f"TTS First Audio: {summary.tts_first_audio_ms:.0f}ms[/]"
+                f"TTS Synth: {summary.tts_synth_ms:.0f}ms (First Audio: {summary.tts_first_audio_ms:.0f}ms)[/]"
             )

@@ -22,6 +22,68 @@ KNOWN_FOLDERS: dict[str, str] = {
     "home": "home",
 }
 
+_BROWSERS = r"(chrome|google\s+chrome|brave(?:\s+browser)?|edge|microsoft\s+edge|msedge)"
+_OPEN_VERB = r"(?:open|launch|start|run|kholo|khol\s+do|open\s+karo)"
+
+# Browser + profile + optional site (checked before generic "and" guard)
+_BROWSER_SITE_PROFILE_RE = re.compile(
+    rf"^{_OPEN_VERB}\s+(.+?)\s+in\s+{_BROWSERS}\s+(?:with|using)\s+(?:the\s+)?(?:profile\s+)?(.+?)(?:\s+profile)?$",
+    re.IGNORECASE,
+)
+_BROWSER_PROFILE_RE_1 = re.compile(
+    rf"^{_OPEN_VERB}\s+{_BROWSERS}\s+(?:with|using|and\s+(?:selec[t]?|choose|pick|use)|selec[t]?|choose|pick)\s+(?:the\s+)?(?:profile\s+)?(.+?)(?:\s+profile)?$",
+    re.IGNORECASE,
+)
+_BROWSER_PROFILE_RE_2 = re.compile(
+    rf"^{_OPEN_VERB}\s+{_BROWSERS}\s+(.+?)\s+profile$",
+    re.IGNORECASE,
+)
+_BROWSER_PROFILE_RE_3 = re.compile(
+    rf"^{_OPEN_VERB}\s+(.+?)\s+profile\s+(?:in|on|with)\s+{_BROWSERS}$",
+    re.IGNORECASE,
+)
+_BROWSER_PROFILE_HINGLISH_RE = re.compile(
+    rf"^{_BROWSERS}\s+(?:me|mein)\s+(.+?)\s+profile\s+(?:kholo|khol\s+do|open\s+karo)$",
+    re.IGNORECASE,
+)
+_SITE_IN_BROWSER_RE = re.compile(
+    rf"^{_OPEN_VERB}\s+(.+?)\s+in\s+{_BROWSERS}$",
+    re.IGNORECASE,
+)
+_SITE_IN_BROWSER_HINGLISH_RE = re.compile(
+    rf"^{_BROWSERS}\s+(?:me|mein)\s+(.+?)\s+(?:kholo|khol\s+do|open\s+karo)$",
+    re.IGNORECASE,
+)
+
+# Media / YouTube / Browser controls
+_PLAY_YOUTUBE_RE = re.compile(
+    r"^play\s+(.+?)\s+on\s+(?:youtube|yt)$",
+    re.IGNORECASE,
+)
+_PLAY_YOUTUBE_HINGLISH_RE = re.compile(
+    r"^(?:youtube|yt)\s+(?:par|pe)\s+(.+?)\s+(?:chalao|chala\s+do|play\s+karo)$",
+    re.IGNORECASE,
+)
+_BROWSER_CONTROL_MAP: dict[str, str] = {
+    "pause video": "pause",
+    "pause the video": "pause",
+    "resume video": "play",
+    "resume the video": "play",
+    "play video": "play",
+    "play the video": "play",
+    "mute video": "mute",
+    "mute the video": "mute",
+    "unmute video": "unmute",
+    "unmute the video": "unmute",
+    "fullscreen": "fullscreen",
+    "full screen": "fullscreen",
+    "fullscreen video": "fullscreen",
+    "scroll down": "scroll_down",
+    "scroll up": "scroll_up",
+    "close browser": "close",
+    "close the browser": "close",
+}
+
 _BLOCKED_CONNECTORS_RE = re.compile(
     r"(?:,|;|&&|\n|\b(?:and|then|also|plus|aur|fir|phir|after\s+that|baad\s+me|uske\s+baad)\b)",
     re.IGNORECASE,
@@ -113,6 +175,15 @@ _FILE_EXT_TLD_DENYLIST = {
 }
 
 
+def _canonical_browser(raw_browser: str) -> str:
+    lower = " ".join(raw_browser.lower().split())
+    if "chrome" in lower:
+        return "chrome"
+    if "brave" in lower:
+        return "brave"
+    return "edge"
+
+
 @dataclass(frozen=True)
 class FastPathMatch:
     """Resolved deterministic tool invocation matched by `FastPathRouter`."""
@@ -131,9 +202,6 @@ class FastPathRouter:
         if not raw:
             return None
 
-        if self._has_multistep_or_generative_cue(raw):
-            return None
-
         cleaned = raw.rstrip(".!?").strip()
         while True:
             updated = _POLITE_PREFIX_RE.sub("", cleaned).strip()
@@ -143,6 +211,34 @@ class FastPathRouter:
 
         if not cleaned:
             return None
+
+        # Check explicit browser + profile/site patterns BEFORE generic "and" guard
+        # so "open chrome and select Bhanu profile" routes directly via Fast-Path.
+        browser_match = self._match_browser_profile_or_site(cleaned)
+        if browser_match is not None:
+            return browser_match
+
+        if self._has_multistep_or_generative_cue(raw):
+            return None
+
+        ctrl_action = _BROWSER_CONTROL_MAP.get(cleaned.lower())
+        if ctrl_action is not None:
+            return FastPathMatch(
+                tool_name="browser_control",
+                arguments={"action": ctrl_action},
+                label=f"browser_control({ctrl_action})",
+            )
+
+        for yt_pat in (_PLAY_YOUTUBE_RE, _PLAY_YOUTUBE_HINGLISH_RE):
+            m = yt_pat.match(cleaned)
+            if m:
+                query = m.group(1).strip().strip('"').strip("'")
+                if query:
+                    return FastPathMatch(
+                        tool_name="play_youtube_video",
+                        arguments={"query": query},
+                        label="play_youtube_video",
+                    )
 
         if _TIME_RE.match(cleaned):
             return FastPathMatch(
@@ -167,6 +263,76 @@ class FastPathRouter:
             return None
 
         return self._route_open_target(target)
+
+    def _match_browser_profile_or_site(self, cleaned: str) -> FastPathMatch | None:
+        def _has_forbidden_parts(*parts: str) -> bool:
+            combined = " ".join(parts)
+            return bool(
+                _BLOCKED_VERBS_RE.search(combined)
+                or re.search(r"[,;&\n]|\bthen\b|\balso\b|\baur\b|\bfir\b", combined, re.IGNORECASE)
+            )
+
+        # 1. "open <site> in <browser> with <name> profile"
+        m = _BROWSER_SITE_PROFILE_RE.match(cleaned)
+        if m:
+            url, browser, profile = m.group(1).strip(), _canonical_browser(m.group(2)), m.group(3).strip()
+            if not _has_forbidden_parts(url, profile) and not re.search(r"\band\b", url, re.IGNORECASE):
+                return FastPathMatch(
+                    tool_name="open_in_browser",
+                    arguments={"browser": browser, "url": url, "profile": profile},
+                    label=f"open_in_browser({browser}, {profile})",
+                )
+
+        # 2. "open <browser> and select/with <name> profile" or "open <browser> <name> profile"
+        for pat, b_idx, p_idx in (
+            (_BROWSER_PROFILE_RE_1, 1, 2),
+            (_BROWSER_PROFILE_RE_2, 1, 2),
+            (_BROWSER_PROFILE_RE_3, 2, 1),
+            (_BROWSER_PROFILE_HINGLISH_RE, 1, 2),
+        ):
+            m = pat.match(cleaned)
+            if m:
+                browser = _canonical_browser(m.group(b_idx))
+                profile = m.group(p_idx).strip().strip('"').strip("'")
+                if profile and not _has_forbidden_parts(profile) and not re.search(r"\band\b", profile, re.IGNORECASE):
+                    return FastPathMatch(
+                        tool_name="open_in_browser",
+                        arguments={"browser": browser, "profile": profile},
+                        label=f"open_in_browser({browser}, {profile})",
+                    )
+
+        # 3. "open <site> in <browser>" / "<browser> me <site> kholo"
+        for pat, site_idx, b_idx in (
+            (_SITE_IN_BROWSER_RE, 1, 2),
+            (_SITE_IN_BROWSER_HINGLISH_RE, 2, 1),
+        ):
+            m = pat.match(cleaned)
+            if m:
+                site = m.group(site_idx).strip().strip('"').strip("'")
+                browser = _canonical_browser(m.group(b_idx))
+                if (
+                    site
+                    and not _has_forbidden_parts(site)
+                    and not re.search(r"\band\b", site, re.IGNORECASE)
+                    and self._is_valid_site_or_url(site)
+                ):
+                    return FastPathMatch(
+                        tool_name="open_in_browser",
+                        arguments={"browser": browser, "url": site},
+                        label=f"open_in_browser({browser})",
+                    )
+
+        return None
+
+    def _is_valid_site_or_url(self, site: str) -> bool:
+        lower = site.lower().strip()
+        if lower in WEBSITE_SHORTHANDS or _URL_SCHEME_RE.match(site):
+            return True
+        if _DOMAIN_RE.match(site):
+            host = site.split("/", 1)[0]
+            tld = host.rsplit(".", 1)[-1].lower()
+            return tld not in _FILE_EXT_TLD_DENYLIST
+        return False
 
     def _has_multistep_or_generative_cue(self, text: str) -> bool:
         if _BLOCKED_CONNECTORS_RE.search(text):

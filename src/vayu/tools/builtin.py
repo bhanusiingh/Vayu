@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
-from vayu.tools.browser import open_website, search_web
+from vayu.config import Settings, get_settings
+from vayu.tools.browser import (
+    list_browser_profiles,
+    open_in_browser,
+    open_website,
+    search_web,
+)
+from vayu.tools.browser_controller import BrowserController
 from vayu.tools.filesystem import (
     append_to_file,
     create_and_write_file,
@@ -19,11 +26,26 @@ from vayu.tools.system import (
     read_clipboard,
     write_clipboard,
 )
+from vayu.tools.web_reader import fetch_webpage_text, web_search_snippets
 
 
-def build_default_registry() -> ToolRegistry:
-    """Construct and populate the default Phase 2 ToolRegistry."""
+def build_default_registry(
+    settings: Settings | None = None,
+    *,
+    browser_controller: BrowserController | None = None,
+) -> ToolRegistry:
+    """Construct and populate Vayu's default Phase 2 + Phase 4 ToolRegistry."""
+    cfg = settings or get_settings()
+    controller = browser_controller or BrowserController(
+        profile_dir=cfg.BROWSER_PROFILE_DIR,
+        idle_timeout_sec=cfg.BROWSER_IDLE_TIMEOUT_SEC,
+        headless=cfg.BROWSER_HEADLESS,
+        nav_timeout_ms=cfg.BROWSER_NAV_TIMEOUT_MS,
+    )
+
     registry = ToolRegistry()
+    # Store reference so CLI / shutdown hooks can cleanly close lazy Playwright browser
+    registry.browser_controller = controller  # type: ignore[attr-defined]
 
     registry.register(
         name="open_folder",
@@ -144,7 +166,7 @@ def build_default_registry() -> ToolRegistry:
 
     registry.register(
         name="open_website",
-        description="Open a website URL or shorthand name (youtube, github, gmail, google, whatsapp) in the default browser.",
+        description="Open a website URL or shorthand name (youtube, github, gmail, google, whatsapp) in the system default browser. If the user specifies Chrome, Brave, Edge, or a browser profile, ALWAYS use open_in_browser instead.",
         parameters={
             "type": "object",
             "properties": {
@@ -159,8 +181,50 @@ def build_default_registry() -> ToolRegistry:
     )
 
     registry.register(
+        name="open_in_browser",
+        description="Launch Chrome, Brave, or Edge natively with an optional user profile name (bypasses the profile picker via --profile-directory) and optional website URL. ALWAYS use this whenever a specific browser or profile is requested.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "browser": {
+                    "type": "string",
+                    "enum": ["chrome", "brave", "edge"],
+                    "description": "Target browser ('chrome', 'brave', or 'edge').",
+                },
+                "url": {
+                    "type": "string",
+                    "description": "Optional website shorthand or URL to open.",
+                },
+                "profile": {
+                    "type": "string",
+                    "description": "Optional profile display name or Google account name (e.g., 'Bhanu').",
+                },
+            },
+            "required": ["browser"],
+        },
+        handler=open_in_browser,
+    )
+
+    registry.register(
+        name="list_browser_profiles",
+        description="List discovered Windows profile names and directories for Chrome, Brave, or Edge.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "browser": {
+                    "type": "string",
+                    "enum": ["chrome", "brave", "edge"],
+                    "description": "Browser to inspect (default: 'chrome').",
+                }
+            },
+            "required": [],
+        },
+        handler=list_browser_profiles,
+    )
+
+    registry.register(
         name="search_web",
-        description="Search Google, YouTube, GitHub, or Stack Overflow for a query in the default browser.",
+        description="Search Google, YouTube, GitHub, or Stack Overflow visually in the default browser.",
         parameters={
             "type": "object",
             "properties": {
@@ -179,9 +243,125 @@ def build_default_registry() -> ToolRegistry:
         handler=search_web,
     )
 
+    def _play_youtube_video(query: str) -> str:
+        res = controller.play_youtube(query)
+        if not res.get("success"):
+            return f"Error: {res.get('error', 'Failed to play YouTube video.')}"
+        return f"Playing YouTube video: {res.get('title', query)} ({res.get('url', '')})"
+
+    registry.register(
+        name="play_youtube_video",
+        description="Search YouTube in Vayu's interactive browser and automatically start playing the first matching video.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Video title, artist, or topic to play on YouTube.",
+                }
+            },
+            "required": ["query"],
+        },
+        handler=_play_youtube_video,
+    )
+
+    registry.register(
+        name="browser_control",
+        description="Control the active Vayu Playwright browser tab (pause, play, resume, mute, unmute, fullscreen, scroll_down, scroll_up, back, forward, reload, close).",
+        parameters={
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "pause",
+                        "play",
+                        "resume",
+                        "mute",
+                        "unmute",
+                        "fullscreen",
+                        "scroll_down",
+                        "scroll_up",
+                        "back",
+                        "forward",
+                        "reload",
+                        "close",
+                    ],
+                    "description": "Media or navigation control action.",
+                }
+            },
+            "required": ["action"],
+        },
+        handler=controller.control,
+    )
+
+    def _read_webpage(url: str = "", max_chars: int = 8000) -> str:
+        res = (
+            fetch_webpage_text(url, max_chars=max_chars, controller=controller)
+            if url.strip()
+            else controller.get_active_page_text(max_chars=max_chars)
+        )
+        if not res.get("success"):
+            return f"Error: {res.get('error', 'Failed to read webpage.')}"
+        title = res.get("title") or "(No title)"
+        page_url = res.get("url") or url
+        source = res.get("source") or "httpx"
+        return f"Title: {title}\nURL: {page_url}\nSource: {source}\n\n{res.get('content', '')}"
+
+    registry.register(
+        name="read_webpage",
+        description="Read clean article text from a webpage URL (fast HTTP-first extraction with Playwright fallback) or from the currently open Vayu browser tab when url is omitted.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "Webpage URL to read; omit to read the active Playwright tab.",
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "description": "Maximum characters to extract (default: 8000).",
+                },
+            },
+            "required": [],
+        },
+        handler=_read_webpage,
+    )
+
+    def _search_web_info(query: str, max_results: int = 5) -> str:
+        snippets = web_search_snippets(query, max_results=max_results)
+        if not snippets:
+            return f"No web snippets found for: {query}"
+        lines = [f"Web search results for '{query}':"]
+        for idx, item in enumerate(snippets, start=1):
+            lines.append(f"{idx}. {item['title']} ({item['url']})")
+            if item.get("snippet"):
+                lines.append(f"   {item['snippet']}")
+        return "\n".join(lines)
+
+    registry.register(
+        name="search_web_info",
+        description="Search the web silently via lightweight HTTP and return titles, URLs, and text snippets for Vayu to summarize.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Search query text.",
+                },
+                "max_results": {
+                    "type": "integer",
+                    "description": "Maximum number of results (default: 5).",
+                },
+            },
+            "required": ["query"],
+        },
+        handler=_search_web_info,
+    )
+
     registry.register(
         name="open_app",
-        description="Launch an allowlisted Windows 11 application (notepad, calculator, vs code, terminal, powershell, explorer, task manager, settings, paint, brave, chrome, edge).",
+        description="Launch an allowlisted Windows 11 application (notepad, calculator, vs code, terminal, powershell, explorer, task manager, settings, paint, brave, chrome, edge). Do NOT use this when opening a URL in a browser or selecting a specific browser profile — use open_in_browser instead.",
         parameters={
             "type": "object",
             "properties": {

@@ -102,6 +102,26 @@ class Settings(BaseSettings):
         description="Root directory for locally cached voice/wakeword model files.",
     )
 
+    # Phase 4: Playwright browser control settings
+    BROWSER_PROFILE_DIR: str = Field(
+        default=".vayu_browser_profile",
+        description="Persistent user-data directory for Vayu's lazy Playwright browser.",
+    )
+    BROWSER_IDLE_TIMEOUT_SEC: float = Field(
+        default=300.0,
+        gt=0.0,
+        description="Idle seconds before Playwright browser auto-closes to free RAM.",
+    )
+    BROWSER_HEADLESS: bool = Field(
+        default=False,
+        description="Run Playwright Chromium headless (false keeps YouTube visible).",
+    )
+    BROWSER_NAV_TIMEOUT_MS: int = Field(
+        default=15000,
+        gt=0,
+        description="Default navigation timeout in milliseconds for Playwright.",
+    )
+
 
 def get_settings() -> Settings:
     """Create a fresh Settings instance from the current environment."""
