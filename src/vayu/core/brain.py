@@ -15,6 +15,7 @@ from vayu.core import diagnostics
 from vayu.core.diagnostics import GpuResidencyStatus
 from vayu.core.prompts import VAYU_SYSTEM_PROMPT
 from vayu.core.types import Message, StreamEvent, TurnMetrics
+from vayu.memory.context import RollingContextGuard
 
 _INT_PATTERN = re.compile(r"^-?\d+$")
 
@@ -169,11 +170,13 @@ class VayuBrain:
         client: ollama.Client | None = None,
         async_client: ollama.AsyncClient | None = None,
         system_prompt: str = VAYU_SYSTEM_PROMPT,
+        context_guard: RollingContextGuard | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.client = client or ollama.Client(host=self.settings.OLLAMA_HOST)
         self._async_client = async_client
         self.system_prompt = system_prompt
+        self.context_guard = context_guard or RollingContextGuard()
         self.history: list[Message] = []
 
     @property
@@ -183,8 +186,9 @@ class VayuBrain:
         return self._async_client
 
     def clear_history(self) -> None:
-        """Reset conversation history while keeping the system prompt intact."""
+        """Reset conversation history and rolling digest while keeping system prompt intact."""
         self.history.clear()
+        self.context_guard.clear()
 
     def add_message(self, message: Message) -> None:
         """Append a message (e.g., a Phase 2 tool result) and enforce the history window."""
@@ -225,6 +229,7 @@ class VayuBrain:
         think: bool | None = None,
         *,
         visual_note: str | None = None,
+        extra_system_context: str | None = None,
     ) -> Iterator[StreamEvent]:
         """Stream a chat turn synchronously, yielding structured `StreamEvent` items."""
         user_msg, chat_kwargs = self._prepare_chat_call(
@@ -232,6 +237,7 @@ class VayuBrain:
             images=images,
             tools=tools,
             think=think,
+            extra_system_context=extra_system_context,
         )
         yield from self._run_sync_stream(chat_kwargs, user_msg=user_msg, visual_note=visual_note)
 
@@ -239,6 +245,8 @@ class VayuBrain:
         self,
         tools: list[dict[str, Any]] | None = None,
         think: bool | None = None,
+        *,
+        extra_system_context: str | None = None,
     ) -> Iterator[StreamEvent]:
         """Continue streaming from existing history (used after appending tool outputs)."""
         _, chat_kwargs = self._prepare_chat_call(
@@ -246,6 +254,7 @@ class VayuBrain:
             images=None,
             tools=tools,
             think=think,
+            extra_system_context=extra_system_context,
         )
         yield from self._run_sync_stream(chat_kwargs, user_msg=None)
 
@@ -257,6 +266,7 @@ class VayuBrain:
         think: bool | None = None,
         *,
         visual_note: str | None = None,
+        extra_system_context: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """Stream a chat turn asynchronously, yielding structured `StreamEvent` items."""
         user_msg, chat_kwargs = self._prepare_chat_call(
@@ -264,6 +274,7 @@ class VayuBrain:
             images=images,
             tools=tools,
             think=think,
+            extra_system_context=extra_system_context,
         )
         async for event in self._run_async_stream(
             chat_kwargs, user_msg=user_msg, visual_note=visual_note
@@ -274,6 +285,8 @@ class VayuBrain:
         self,
         tools: list[dict[str, Any]] | None = None,
         think: bool | None = None,
+        *,
+        extra_system_context: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """Async continuation from existing history after appending tool outputs."""
         _, chat_kwargs = self._prepare_chat_call(
@@ -281,6 +294,7 @@ class VayuBrain:
             images=None,
             tools=tools,
             think=think,
+            extra_system_context=extra_system_context,
         )
         async for event in self._run_async_stream(chat_kwargs, user_msg=None):
             yield event
@@ -324,11 +338,20 @@ class VayuBrain:
         images: list[str] | None,
         tools: list[dict[str, Any]] | None,
         think: bool | None,
+        extra_system_context: str | None = None,
     ) -> tuple[Message | None, dict[str, Any]]:
         use_think = self.settings.DEFAULT_THINK if think is None else think
         user_msg = Message(role="user", content=user_text, images=images) if user_text is not None else None
 
-        messages: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
+        prompt_parts = [self.system_prompt]
+        digest = self.context_guard.format_digest()
+        if digest:
+            prompt_parts.append(digest)
+        if extra_system_context and extra_system_context.strip():
+            prompt_parts.append(extra_system_context.strip())
+        system_content = "\n\n".join(prompt_parts)
+
+        messages: list[dict[str, Any]] = [{"role": "system", "content": system_content}]
         for msg in self.history:
             messages.append(msg.to_ollama_dict())
         if user_msg is not None:
@@ -372,13 +395,17 @@ class VayuBrain:
         self._trim_history()
 
     def _trim_history(self) -> None:
-        """Retain at most `MAX_HISTORY_TURNS` user-initiated turns in history."""
+        """Retain at most `MAX_HISTORY_TURNS` user-initiated turns; archive evicted turns into digest."""
         max_turns = self.settings.MAX_HISTORY_TURNS
         if max_turns <= 0:
+            if self.history:
+                self.context_guard.record_evicted_messages(self.history)
             self.history.clear()
             return
 
         user_indices = [idx for idx, msg in enumerate(self.history) if msg.role == "user"]
         if len(user_indices) > max_turns:
             cutoff = user_indices[-max_turns]
+            evicted = self.history[:cutoff]
+            self.context_guard.record_evicted_messages(evicted)
             self.history = self.history[cutoff:]

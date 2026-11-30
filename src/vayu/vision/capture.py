@@ -36,8 +36,8 @@ class CapturedImage:
 def _encode_pil_image(
     img: Image.Image,
     *,
-    max_width: int = 1280,
-    quality: int = 85,
+    max_width: int = 960,
+    quality: int = 82,
     source: str = "screen",
     label: str = "",
     capture_ms: float = 0.0,
@@ -92,8 +92,8 @@ def _grab_region(sct: object, region: dict[str, int]) -> Image.Image:
 def capture_screen(
     monitor: int = 1,
     *,
-    max_width: int = 1280,
-    quality: int = 85,
+    max_width: int = 960,
+    quality: int = 82,
 ) -> CapturedImage:
     """Capture a full display monitor quickly via `mss`."""
     t0 = time.perf_counter()
@@ -164,8 +164,8 @@ def _get_foreground_window_info() -> tuple[str, tuple[int, int, int, int] | None
 
 def capture_active_window(
     *,
-    max_width: int = 1280,
-    quality: int = 85,
+    max_width: int = 960,
+    quality: int = 82,
 ) -> CapturedImage:
     """Capture the focused Windows 11 foreground window, falling back cleanly to primary screen."""
     t0 = time.perf_counter()
@@ -215,8 +215,8 @@ def capture_active_window(
 def capture_webcam(
     camera_index: int = 0,
     *,
-    max_width: int = 960,
-    quality: int = 85,
+    max_width: int = 640,
+    quality: int = 82,
 ) -> CapturedImage:
     """Lazy-import OpenCV, grab a single webcam frame, and release camera immediately."""
     import cv2
@@ -260,15 +260,16 @@ def capture_webcam(
 def capture_by_mode(
     mode: VisionSource,
     *,
-    max_width: int = 1280,
-    quality: int = 85,
+    max_width: int = 960,
+    quality: int = 82,
     camera_index: int = 0,
+    webcam_max_width: int = 640,
 ) -> CapturedImage:
     """Dispatch a vision capture by source mode (`screen`, `window`, or `webcam`)."""
     if mode == "window":
         return capture_active_window(max_width=max_width, quality=quality)
     if mode == "webcam":
-        cam_width = min(max_width, 960)
+        cam_width = min(max_width, webcam_max_width)
         return capture_webcam(camera_index=camera_index, max_width=cam_width, quality=quality)
     return capture_screen(monitor=1, max_width=max_width, quality=quality)
 
@@ -277,8 +278,8 @@ def save_screenshot(
     file_path: str = "",
     mode: str = "screen",
     *,
-    max_width: int = 1280,
-    quality: int = 85,
+    max_width: int = 960,
+    quality: int = 82,
 ) -> str:
     """Capture screen or active window and save it cleanly to disk."""
     target_raw = file_path.strip()

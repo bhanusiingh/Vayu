@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import sounddevice as sd
 from rich.console import Console
 
 from vayu.config import Settings, get_settings
@@ -19,6 +20,7 @@ from vayu.core.agent import VayuAgent
 from vayu.core.text_utils import SentenceBuffer, split_for_speech
 from vayu.core.types import AgentEvent
 from vayu.voice.audio import compute_rms, play_chime, record_utterance
+from vayu.voice.interrupt import SpokenInterruptMonitor, is_interrupt_command
 from vayu.voice.stt import FasterWhisperSTT, TranscriptionResult
 from vayu.voice.tts import PiperTTS
 from vayu.voice.wakeword import VayuKeywordWakeDetector, WakeWordDetector
@@ -155,6 +157,7 @@ class VoiceSession:
         play_chime_fn: Callable[..., None] | None = None,
         key_poll_fn: Callable[[], str | None] | None = None,
         mic_barge_in_probe: Callable[[], float] | None = None,
+        interrupt_monitor_factory: Callable[..., SpokenInterruptMonitor] | None = None,
     ) -> None:
         self.agent = agent
         self.settings = settings or get_settings()
@@ -164,6 +167,7 @@ class VoiceSession:
         self.play_chime_fn = play_chime_fn or play_chime
         self.key_poll_fn = key_poll_fn or poll_windows_barge_in_key
         self.mic_barge_in_probe = mic_barge_in_probe
+        self._interrupt_monitor_factory = interrupt_monitor_factory
 
         self.stt = stt or FasterWhisperSTT(
             model_size=self.settings.STT_MODEL_SIZE,
@@ -188,7 +192,10 @@ class VoiceSession:
                 self.wakeword = VayuKeywordWakeDetector(
                     self.stt,
                     wake_word_name=self.settings.WAKE_WORD_NAME,
+                    wake_phrases=self.settings.WAKE_PHRASES,
                     vad_threshold=self.settings.WAKE_WORD_THRESHOLD,
+                    silence_duration_sec=min(0.55, self.settings.VOICE_SILENCE_SEC),
+                    min_speech_sec=self.settings.VOICE_MIN_SPEECH_SEC,
                     record_fn=self.record_fn,
                 )
 
@@ -212,11 +219,19 @@ class VoiceSession:
             self.console.print(f"[yellow]Warning:[/] {self.tts.fallback_reason}")
 
         if load_wakeword and self.settings.WAKE_WORD_ENABLED:
-            with self.console.status("[cyan]Loading CPU wake-word detector (ONNX)...[/]"):
+            with self.console.status("[cyan]Loading CPU wake-word detector...[/]"):
                 self.wakeword.load()
             if self.wakeword.status_message:
                 style = "yellow" if self.wakeword.degraded else "cyan"
                 self.console.print(f"[{style}]{self.wakeword.status_message}[/]")
+
+    def _safe_glyph(self, glyph: str, fallback: str) -> str:
+        encoding = getattr(self.console.file, "encoding", None) or "utf-8"
+        try:
+            glyph.encode(encoding)
+            return glyph
+        except (UnicodeEncodeError, LookupError):
+            return fallback
 
     def stream_agent_with_tts(
         self,
@@ -225,7 +240,7 @@ class VoiceSession:
         render_text: bool = True,
     ) -> tuple[str, float, float | None, bool, float, float, int, bool]:
         """Bridge an `AgentEvent` stream into `SentenceBuffer` and `PiperTTS` in real time."""
-        sentence_buf = SentenceBuffer()
+        sentence_buf = SentenceBuffer(early_first_chunk=True)
         full_parts: list[str] = []
         sentences_queued = 0
         llm_ttft_ms = 0.0
@@ -235,14 +250,22 @@ class VoiceSession:
         turn_start = time.perf_counter()
         first_dispatch_at: float | None = None
         first_audio_at: float | None = None
+        speech_cancelled = threading.Event()
+        interrupted_phrases: list[str] = []
 
         def _on_first_audio(ts: float) -> None:
             nonlocal first_audio_at
             if first_audio_at is None:
                 first_audio_at = ts
 
+        def _on_voice_interrupt(phrase: str) -> None:
+            speech_cancelled.set()
+            interrupted_phrases.append(phrase)
+
         def _dispatch_sentence(sentence: str) -> None:
             nonlocal first_dispatch_at, sentences_queued
+            if speech_cancelled.is_set():
+                return
             if first_dispatch_at is None:
                 first_dispatch_at = time.perf_counter()
             self.tts.speak_async(sentence)
@@ -250,77 +273,136 @@ class VoiceSession:
 
         self.tts.set_first_audio_callback(_on_first_audio)
 
+        interrupt_monitor: SpokenInterruptMonitor | None = None
+        should_start_monitor = (
+            self.settings.VOICE_INTERRUPT_ENABLED
+            and self.tts.available
+            and (
+                self._interrupt_monitor_factory is not None
+                or getattr(self.tts, "_output_stream_factory", None) is sd.OutputStream
+            )
+        )
+        if should_start_monitor:
+            if self._interrupt_monitor_factory is not None:
+                interrupt_monitor = self._interrupt_monitor_factory(
+                    tts=self.tts,
+                    stt=self.stt,
+                    phrases=self.settings.VOICE_INTERRUPT_PHRASES,
+                    min_rms=self.settings.VOICE_INTERRUPT_MIN_RMS,
+                    rms_ratio=self.settings.VOICE_INTERRUPT_RMS_RATIO,
+                    speech_cancelled=speech_cancelled,
+                    on_interrupt=_on_voice_interrupt,
+                )
+            else:
+                interrupt_monitor = SpokenInterruptMonitor(
+                    tts=self.tts,
+                    stt=self.stt,
+                    phrases=self.settings.VOICE_INTERRUPT_PHRASES,
+                    min_rms=self.settings.VOICE_INTERRUPT_MIN_RMS,
+                    rms_ratio=self.settings.VOICE_INTERRUPT_RMS_RATIO,
+                    speech_cancelled=speech_cancelled,
+                    on_interrupt=_on_voice_interrupt,
+                )
+            interrupt_monitor.start()
+
         started_content = False
         started_thinking = False
+        keypress_interrupted = False
 
-        for event in events:
-            if event.type == "vision_capture":
-                if render_text:
-                    self.console.print(f"[dim][VISION] {event.text}[/]", highlight=False)
-            elif event.type == "fast_path":
-                used_fast_path = True
-                fast_path_ms = event.latency_ms
-                if render_text:
-                    ms = event.latency_ms or 0.0
-                    self.console.print(
-                        f"[dim][FAST] Fast-Path: {event.tool_name} ({ms:.1f}ms)[/]",
-                        highlight=False,
-                    )
-            elif event.type == "thinking":
-                if render_text:
-                    if not started_thinking:
-                        self.console.print("\n[dim italic]Thinking:[/]")
-                        started_thinking = True
-                    self.console.print(
-                        event.text, end="", style="dim italic", markup=False, highlight=False
-                    )
-                    self.console.file.flush()
-            elif event.type == "tool_start":
-                if render_text and (started_thinking or started_content):
-                    self.console.print()
-                    started_thinking = False
-                    started_content = False
-            elif event.type == "tool_result" and event.tool_result is not None:
-                if render_text:
-                    res = event.tool_result
-                    summary = " ".join((res.output or res.error or "").split())[:120]
-                    color = "yellow" if res.cancelled else ("dim" if res.success else "red")
-                    self.console.print(
-                        f"[{color}][TOOL] {event.tool_name} -> {summary}[/]",
-                        highlight=False,
-                    )
-            elif event.type == "content":
-                full_parts.append(event.text)
-                if render_text:
-                    if not started_content:
-                        prefix = "\n\n" if started_thinking else ""
-                        self.console.print(f"{prefix}[bold cyan]Vayu>[/] ", end="")
-                        started_content = True
-                    self.console.print(event.text, end="", markup=False, highlight=False)
-                    self.console.file.flush()
+        try:
+            for event in events:
+                if not speech_cancelled.is_set():
+                    key = self.key_poll_fn()
+                    if key in ("esc", "space"):
+                        speech_cancelled.set()
+                        keypress_interrupted = True
+                        self.tts.stop()
 
-                for sentence in sentence_buf.feed(event.text):
-                    _dispatch_sentence(sentence)
-            elif event.type == "done":
-                if event.metrics is not None:
-                    llm_ttft_ms = event.metrics.ttft_ms
-                if event.used_fast_path:
+                if event.type == "vision_capture":
+                    if render_text:
+                        self.console.print(f"[dim][VISION] {event.text}[/]", highlight=False)
+                elif event.type == "fast_path":
                     used_fast_path = True
                     fast_path_ms = event.latency_ms
+                    if render_text:
+                        ms = event.latency_ms or 0.0
+                        self.console.print(
+                            f"[dim][FAST] Fast-Path: {event.tool_name} ({ms:.1f}ms)[/]",
+                            highlight=False,
+                        )
+                elif event.type == "thinking":
+                    if render_text:
+                        if not started_thinking:
+                            self.console.print("\n[dim italic]Thinking:[/]")
+                            started_thinking = True
+                        self.console.print(
+                            event.text, end="", style="dim italic", markup=False, highlight=False
+                        )
+                        self.console.file.flush()
+                elif event.type == "tool_start":
+                    if render_text and (started_thinking or started_content):
+                        self.console.print()
+                        started_thinking = False
+                        started_content = False
+                elif event.type == "tool_result" and event.tool_result is not None:
+                    if render_text:
+                        res = event.tool_result
+                        summary = " ".join((res.output or res.error or "").split())[:120]
+                        color = "yellow" if res.cancelled else ("dim" if res.success else "red")
+                        self.console.print(
+                            f"[{color}][TOOL] {event.tool_name} -> {summary}[/]",
+                            highlight=False,
+                        )
+                elif event.type == "content":
+                    full_parts.append(event.text)
+                    if render_text:
+                        if not started_content:
+                            prefix = "\n\n" if started_thinking else ""
+                            self.console.print(f"{prefix}[bold cyan]Vayu>[/] ", end="")
+                            started_content = True
+                        self.console.print(event.text, end="", markup=False, highlight=False)
+                        self.console.file.flush()
 
-        if render_text and (started_thinking or started_content):
-            self.console.print()
+                    if not speech_cancelled.is_set():
+                        for sentence in sentence_buf.feed(event.text):
+                            _dispatch_sentence(sentence)
+                elif event.type == "done":
+                    if event.metrics is not None:
+                        llm_ttft_ms = event.metrics.ttft_ms
+                    if event.used_fast_path:
+                        used_fast_path = True
+                        fast_path_ms = event.latency_ms
 
-        for tail in sentence_buf.flush():
-            _dispatch_sentence(tail)
+            if render_text and (started_thinking or started_content):
+                self.console.print()
 
-        full_text = "".join(full_parts)
-        if sentences_queued == 0 and full_text.strip():
-            fallback = split_for_speech(full_text)
-            if fallback:
-                _dispatch_sentence(fallback)
+            if not speech_cancelled.is_set():
+                for tail in sentence_buf.flush():
+                    _dispatch_sentence(tail)
 
-        interrupted = self._wait_for_playback_with_barge_in()
+            full_text = "".join(full_parts)
+            if not speech_cancelled.is_set() and sentences_queued == 0 and full_text.strip():
+                fallback = split_for_speech(full_text)
+                if fallback:
+                    _dispatch_sentence(fallback)
+
+            wait_interrupted = self._wait_for_playback_with_barge_in(
+                speech_cancelled=speech_cancelled
+            )
+            if keypress_interrupted and not interrupted_phrases:
+                self.console.print("[dim][Interrupted playback][/]")
+            interrupted = bool(
+                wait_interrupted or keypress_interrupted or speech_cancelled.is_set() or interrupted_phrases
+            )
+            if interrupted_phrases:
+                mute_icon = self._safe_glyph("🔇", "[Muted]")
+                self.console.print(
+                    f'[dim]{mute_icon} Speech interrupted by voice ("{interrupted_phrases[0]}")[/]'
+                )
+        finally:
+            if interrupt_monitor is not None:
+                interrupt_monitor.stop()
+
         tts_first_ms = (
             round(max(0.0, (first_audio_at - turn_start) * 1000.0), 2)
             if first_audio_at is not None
@@ -391,6 +473,7 @@ class VoiceSession:
             user_text=cleaned,
             think=think,
             confirm_callback=self.confirm_via_voice,
+            voice_mode=True,
         )
         (
             response_text,
@@ -541,7 +624,7 @@ class VoiceSession:
                 while stop_event is None or not stop_event.is_set():
                     wait_sec = 5.0 if first_turn else self.settings.VOICE_FOLLOWUP_SECONDS
                     audio = self.record_fn(
-                        silence_duration_sec=1.1,
+                        silence_duration_sec=self.settings.VOICE_SILENCE_SEC,
                         max_record_sec=15.0,
                         wait_for_speech_timeout_sec=wait_sec,
                         stop_event=stop_event,
@@ -570,7 +653,7 @@ class VoiceSession:
         self.start(load_wakeword=False)
         self.console.print(
             "[cyan]Push-to-Talk voice mode active.[/] "
-            "Press [bold]Enter[/] to speak, [bold]Esc/Space[/] during reply to barge-in, or [bold]q[/] to exit."
+            "Press [bold]Enter[/] to speak, [bold]Esc/Space[/] or say [bold]stop/chup[/] during reply to barge-in, or [bold]q[/] to exit."
         )
 
         while stop_event is None or not stop_event.is_set():
@@ -588,7 +671,7 @@ class VoiceSession:
             self.console.print("[dim]Listening... speak now (auto-stops on silence).[/]")
             try:
                 audio = self.record_fn(
-                    silence_duration_sec=1.1,
+                    silence_duration_sec=self.settings.VOICE_SILENCE_SEC,
                     max_record_sec=15.0,
                     wait_for_speech_timeout_sec=8.0,
                     stop_event=stop_event,
@@ -606,16 +689,22 @@ class VoiceSession:
                 self.console.print("[dim]Exiting Push-to-Talk mode.[/]")
                 break
 
-    def _wait_for_playback_with_barge_in(self) -> bool:
-        """Wait for Piper playback to complete while supporting Esc/Space & optional mic barge-in."""
+    def _wait_for_playback_with_barge_in(
+        self,
+        *,
+        speech_cancelled: threading.Event | None = None,
+    ) -> bool:
+        """Wait for Piper playback to complete while supporting Esc/Space & interrupt state."""
         if not self.tts.available:
-            return False
+            return bool(speech_cancelled is not None and speech_cancelled.is_set())
 
         mic_stream = None
-        if self.settings.VOICE_MIC_BARGE_IN and self.mic_barge_in_probe is None:
+        use_legacy_rms = (
+            self.settings.VOICE_MIC_BARGE_IN
+            and (not self.settings.VOICE_INTERRUPT_ENABLED or self.mic_barge_in_probe is not None)
+        )
+        if use_legacy_rms and self.mic_barge_in_probe is None:
             try:
-                import sounddevice as sd
-
                 mic_stream = sd.InputStream(
                     samplerate=16000,
                     channels=1,
@@ -629,13 +718,18 @@ class VoiceSession:
         consecutive_loud = 0
         try:
             while self.tts.is_speaking:
+                if speech_cancelled is not None and speech_cancelled.is_set():
+                    return True
+
                 key = self.key_poll_fn()
                 if key in ("esc", "space"):
+                    if speech_cancelled is not None:
+                        speech_cancelled.set()
                     self.tts.stop()
                     self.console.print("[dim][Interrupted playback][/]")
                     return True
 
-                if self.settings.VOICE_MIC_BARGE_IN:
+                if use_legacy_rms:
                     rms = 0.0
                     if self.mic_barge_in_probe is not None:
                         rms = self.mic_barge_in_probe()
@@ -645,6 +739,8 @@ class VoiceSession:
                     if rms >= 1200.0:
                         consecutive_loud += 1
                         if consecutive_loud >= 2:
+                            if speech_cancelled is not None:
+                                speech_cancelled.set()
                             self.tts.stop()
                             self.console.print("[dim][Voice barge-in interrupted playback][/]")
                             return True
@@ -661,7 +757,7 @@ class VoiceSession:
                 except Exception:
                     pass
 
-        return False
+        return bool(speech_cancelled is not None and speech_cancelled.is_set())
 
     def _print_voice_metrics(self, summary: VoiceTurnSummary) -> None:
         if summary.used_fast_path:

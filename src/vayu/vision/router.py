@@ -50,7 +50,7 @@ _SCREEN_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:what(?:'s|\s+is)|whats|kya)\b.*\bon\s+(?:my\s+)?screen\b",
+        r"\b(?:what(?:'s|\s+is)?|whats|which|kya)\b.*\b(?:on|in)\s+(?:the\s+|my\s+)?screen\b",
         re.IGNORECASE,
     ),
     re.compile(

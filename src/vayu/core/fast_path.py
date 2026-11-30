@@ -237,6 +237,10 @@ class FastPathRouter:
         if self._has_multistep_or_generative_cue(raw):
             return None
 
+        memory_match = self._match_memory(cleaned)
+        if memory_match is not None:
+            return memory_match
+
         close_tab_match = self._match_close_tab(cleaned)
         if close_tab_match is not None:
             return close_tab_match
@@ -283,6 +287,67 @@ class FastPathRouter:
             return None
 
         return self._route_open_target(target)
+
+    def _match_memory(self, cleaned: str) -> FastPathMatch | None:
+        if re.match(
+            r"^(?:what\s+do\s+you\s+remember(?:\s+about\s+me)?|show\s+(?:my\s+)?memor(?:y|ies)|"
+            r"list\s+(?:my\s+)?(?:memories|saved\s+facts|facts)|my\s+memor(?:y|ies)|"
+            r"mer[ae]\s+memor(?:y|ies)|kya\s+yaad\s+hai)$",
+            cleaned,
+            re.IGNORECASE,
+        ):
+            return FastPathMatch(
+                tool_name="recall_memory",
+                arguments={"query": ""},
+                label="recall_memory(all)",
+            )
+
+        m = re.match(
+            r"^(?:what\s+do\s+you\s+remember\s+about|recall(?:\s+memory)?(?:\s+for|\s+about)?|"
+            r"search\s+memory\s+(?:for|about)?)\s+(.+)$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m:
+            q = m.group(1).strip().strip('"').strip("'")
+            if q:
+                return FastPathMatch(
+                    tool_name="recall_memory",
+                    arguments={"query": q},
+                    label=f"recall_memory({q[:30]})",
+                )
+
+        m = re.match(
+            r"^(?:remember\s+(?:that\s+|this\s*:?\s*)?"
+            r"(?!(?:what|where|when|who|how|why|if|do|did)\b)(.+)|"
+            r"(?:ye\s+|yeh\s+)?yaad\s+rakh(?:na|o|lo)(?:\s+ki)?\s+(.+))$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m:
+            fact = (m.group(1) or m.group(2) or "").strip().strip('"').strip("'")
+            if fact:
+                return FastPathMatch(
+                    tool_name="remember_fact",
+                    arguments={"fact": fact},
+                    label="remember_fact",
+                )
+
+        m = re.match(
+            r"^(?:forget(?:\s+that|\s+about)?|bhool\s+jao)\s+(.+)$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m:
+            target_q = m.group(1).strip().strip('"').strip("'")
+            if target_q and target_q.lower() not in {"it", "this", "that"}:
+                return FastPathMatch(
+                    tool_name="forget_fact",
+                    arguments={"query": target_q},
+                    label="forget_fact",
+                )
+
+        return None
 
     def _match_close_tab(self, cleaned: str) -> FastPathMatch | None:
         def _normalize_target_part(part: str) -> str:

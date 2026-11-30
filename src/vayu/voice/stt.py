@@ -11,8 +11,9 @@ import numpy as np
 from pydantic import BaseModel
 
 DEFAULT_INITIAL_PROMPT = (
-    "Vayu, Hey Vayu, Brave, Chrome, Edge, WhatsApp, YouTube, Guest profile, "
-    "Ashwani, Bhanu, Hinglish, C++, binary search, Downloads, Desktop, VS Code."
+    "Vayu, Hey Vayu, Hi Vayu, Hello Vayu, Wake up bro, Brave, Chrome, Edge, "
+    "WhatsApp, YouTube, Guest profile, Downloads, Desktop, VS Code, Ashwani, Bhanu, "
+    "shut up, stop, mute, chup, Hinglish, C++, binary search."
 )
 
 _BRAILLE_IN_BROWSER_RE = re.compile(
@@ -52,9 +53,9 @@ class FasterWhisperSTT:
 
     def __init__(
         self,
-        model_size: str = "base",
+        model_size: str = "tiny",
         *,
-        cpu_threads: int = 4,
+        cpu_threads: int = 6,
         download_root: str | Path | None = None,
         initial_prompt: str = DEFAULT_INITIAL_PROMPT,
         model: Any | None = None,
@@ -88,7 +89,8 @@ class FasterWhisperSTT:
         audio_int16_16k: np.ndarray,
         *,
         language: str | None = None,
-        vad_filter: bool = True,
+        vad_filter: bool | None = None,
+        fast_interrupt: bool = False,
     ) -> TranscriptionResult:
         """Transcribe a 16 kHz mono int16 (or float32) waveform strictly on CPU."""
         if self._model is None:
@@ -109,15 +111,35 @@ class FasterWhisperSTT:
         else:
             audio_f32 = np.clip(arr.astype(np.float32) / 32768.0, -1.0, 1.0)
 
+        # Skip Whisper's internal Silero VAD on pre-trimmed short clips (<= 6.0s) and fast interrupt checks.
+        use_vad = False if fast_interrupt else ((duration_sec > 6.0) if vad_filter is None else bool(vad_filter))
+        effective_language = (language or "en") if fast_interrupt else language
+        transcribe_kwargs: dict[str, Any] = {
+            "language": effective_language,
+            "vad_filter": use_vad,
+            "beam_size": 1,
+            "best_of": 1,
+            "condition_on_previous_text": False,
+            "without_timestamps": True,
+            "temperature": 0.0,
+            "initial_prompt": None if fast_interrupt else self.initial_prompt,
+        }
+        if fast_interrupt:
+            transcribe_kwargs["max_new_tokens"] = 16
+
         t0 = time.perf_counter()
         try:
-            segments, info = self._model.transcribe(
-                audio_f32,
-                language=language,
-                vad_filter=vad_filter,
-                beam_size=1,
-                initial_prompt=self.initial_prompt,
-            )
+            try:
+                segments, info = self._model.transcribe(audio_f32, **transcribe_kwargs)
+            except TypeError:
+                # Backward-compatible fallback for minimal test doubles
+                segments, info = self._model.transcribe(
+                    audio_f32,
+                    language=effective_language,
+                    vad_filter=use_vad,
+                    beam_size=1,
+                    initial_prompt=None if fast_interrupt else self.initial_prompt,
+                )
             parts = [seg.text.strip() for seg in segments if getattr(seg, "text", "").strip()]
             raw_text = " ".join(parts).strip()
             text = normalize_transcript(raw_text)

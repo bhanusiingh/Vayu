@@ -12,6 +12,7 @@ from vayu.vision.router import VisionRouter
     [
         ("look at my screen", "screen"),
         ("what is on my screen", "screen"),
+        ("What error is visible on my screen?", "screen"),
         ("check my screen", "screen"),
         ("fix the error on my screen", "screen"),
         ("meri screen dekho", "screen"),

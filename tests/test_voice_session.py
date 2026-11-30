@@ -406,10 +406,10 @@ def test_voice_session_default_uses_vayu_keyword_wakeword_and_openwakeword_overr
 
 
 def test_vayu_wake_command_extraction_and_transcript_normalization() -> None:
-    assert extract_wake_command("Hey Vayu") == (True, "")
-    assert extract_wake_command("Vayu, open YouTube") == (True, "open YouTube")
-    assert extract_wake_command("Wayu open downloads") == (True, "open downloads")
-    assert extract_wake_command("open chrome") == (False, "")
+    assert extract_wake_command("Hey Vayu") == ("hey vayu", "")
+    assert extract_wake_command("Vayu, open YouTube") == ("vayu", "open YouTube")
+    assert extract_wake_command("Wayu open downloads") == ("vayu", "open downloads")
+    assert extract_wake_command("open chrome") == (None, "")
 
     assert normalize_transcript("open what's app in braille") == "open WhatsApp in brave"
     assert normalize_transcript("close braille tab") == "close brave tab"
@@ -570,11 +570,13 @@ def test_voice_session_whatsapp_spoken_confirmation(
 @pytest.mark.parametrize("exc_cls", [KeyboardInterrupt, EOFError])
 def test_cli_main_exits_cleanly_on_interrupt_or_eof(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
     exc_cls: type[BaseException],
 ) -> None:
     import vayu.__main__ as cli_main
     from vayu.core.diagnostics import GpuResidencyStatus
 
+    monkeypatch.setenv("MEMORY_DB_PATH", str(tmp_path / "cli_interrupt_test.db"))
     monkeypatch.setattr(
         cli_main.diagnostics,
         "check_ollama_health",

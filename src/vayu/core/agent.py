@@ -3,19 +3,36 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections.abc import Callable, Iterator
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from vayu.core.brain import VayuBrain
 from vayu.core.fast_path import FastPathRouter
 from vayu.core.types import AgentEvent, Message, ToolExecutionResult, TurnMetrics
+from vayu.memory.context import MemoryContextBuilder
 from vayu.tools.filesystem import precheck_delete_path
 from vayu.tools.registry import ToolRegistry
 from vayu.vision.capture import CapturedImage, VisionSource, capture_by_mode
 from vayu.vision.router import VisionRouter
 
+if TYPE_CHECKING:
+    from vayu.memory.store import MemoryStore
+
 ConfirmCallback = Callable[[str, dict[str, Any]], bool]
+VisionRequestMode = Literal["screen", "screen_hd", "window", "webcam"]
+
+_VISION_ACTION_CUE_RE = re.compile(
+    r"\b(?:create|write|save|open|delete|remove|copy|clipboard|search|play|close|"
+    r"message|whatsapp|remember|forget|profile|banao|likho|kholo|hatao|yaad)\b",
+    re.IGNORECASE,
+)
+
+
+def _vision_requires_tools(user_text: str) -> bool:
+    """Return True if a vision turn also asks to perform an OS/file/browser/memory action."""
+    return bool(_VISION_ACTION_CUE_RE.search(user_text or ""))
 
 _SIDE_EFFECT_TOOLS = frozenset(
     {
@@ -50,6 +67,9 @@ class VayuAgent:
         *,
         vision_router: VisionRouter | None = None,
         capture_fn: Callable[[VisionSource], CapturedImage] | None = None,
+        memory_store: MemoryStore | None = None,
+        context_builder: MemoryContextBuilder | None = None,
+        session_id: int | None = None,
         max_iterations: int = 6,
     ) -> None:
         self.brain = brain
@@ -57,17 +77,86 @@ class VayuAgent:
         self.fast_path = fast_path or FastPathRouter()
         self.vision_router = vision_router or VisionRouter()
         self._capture_fn = capture_fn
+        self.memory_store = memory_store
+        if context_builder is not None:
+            self.context_builder = context_builder
+        elif memory_store is not None:
+            settings = brain.settings
+            self.context_builder = MemoryContextBuilder(
+                memory_store,
+                max_pinned_facts=settings.MEMORY_MAX_PINNED_FACTS,
+                max_inject_chars=settings.MEMORY_MAX_INJECT_CHARS,
+            )
+        else:
+            self.context_builder = None
+        self.session_id = session_id
         self.max_iterations = max(1, max_iterations)
 
-    def _capture_for_mode(self, mode: VisionSource) -> CapturedImage:
+    def _ensure_session_id(self, *, mode: str = "cli") -> int | None:
+        if self.memory_store is None:
+            return None
+        if self.session_id is None:
+            self.session_id = self.memory_store.start_session(mode=mode)
+        return self.session_id
+
+    def _log_turn_to_memory(self, user_text: str, assistant_text: str, *, mode: str = "cli") -> None:
+        if self.memory_store is None:
+            return
+        try:
+            sid = self._ensure_session_id(mode=mode)
+            if sid is None:
+                return
+            if user_text.strip():
+                self.memory_store.log_message(sid, "user", user_text)
+            if assistant_text.strip():
+                self.memory_store.log_message(sid, "assistant", assistant_text)
+        except Exception:
+            pass
+
+    def _build_turn_system_context(
+        self,
+        user_text: str,
+        *,
+        voice_mode: bool = False,
+        session_mode: str = "cli",
+    ) -> str | None:
+        parts: list[str] = []
+        if self.context_builder is not None:
+            try:
+                sid = self._ensure_session_id(mode=session_mode)
+                mem_block = self.context_builder.build_memory_block(
+                    user_text,
+                    current_session_id=sid,
+                )
+                if mem_block:
+                    parts.append(mem_block)
+            except Exception:
+                pass
+        if voice_mode:
+            parts.append(
+                "Voice output mode: respond concisely in 1-2 short spoken sentences unless explicitly asked for detailed explanation or code."
+            )
+        return "\n\n".join(parts) if parts else None
+
+    def _capture_for_mode(self, mode: VisionRequestMode) -> CapturedImage:
         if self._capture_fn is not None:
-            return self._capture_fn(mode)
+            base_mode: VisionSource = "screen" if mode == "screen_hd" else mode
+            return self._capture_fn(base_mode)
         settings = self.brain.settings
+        if mode == "screen_hd":
+            return capture_by_mode(
+                "screen",
+                max_width=settings.VISION_HD_MAX_WIDTH,
+                quality=settings.VISION_JPEG_QUALITY,
+                camera_index=settings.VISION_WEBCAM_INDEX,
+                webcam_max_width=settings.VISION_WEBCAM_MAX_WIDTH,
+            )
         return capture_by_mode(
             mode,
             max_width=settings.VISION_MAX_WIDTH,
             quality=settings.VISION_JPEG_QUALITY,
             camera_index=settings.VISION_WEBCAM_INDEX,
+            webcam_max_width=settings.VISION_WEBCAM_MAX_WIDTH,
         )
 
     def run_turn(
@@ -75,22 +164,25 @@ class VayuAgent:
         user_text: str,
         *,
         images: list[str] | None = None,
-        vision_mode: VisionSource | None = None,
+        vision_mode: VisionRequestMode | None = None,
         think: bool | None = None,
         confirm_callback: ConfirmCallback | None = None,
+        voice_mode: bool = False,
     ) -> Iterator[AgentEvent]:
         """Run a full user turn through Vision capture, Fast-Path, or the multi-step LLM loop."""
         turn_start = time.perf_counter()
         visual_note: str | None = None
+        session_mode = "voice" if voice_mode else "cli"
 
         if images is None:
-            detected_mode = vision_mode or self.vision_router.detect(user_text)
+            detected_mode: VisionRequestMode | None = vision_mode or self.vision_router.detect(user_text)
             if detected_mode is not None:
                 try:
                     captured = self._capture_for_mode(detected_mode)
                 except Exception as exc:
                     msg = f"Visual capture unavailable ({detected_mode}): {exc}"
                     yield AgentEvent(type="content", text=msg)
+                    self._log_turn_to_memory(user_text, msg, mode=session_mode)
                     yield AgentEvent(
                         type="done",
                         latency_ms=round((time.perf_counter() - turn_start) * 1000.0, 2),
@@ -123,6 +215,7 @@ class VayuAgent:
 
                 self.brain.add_message(Message(role="user", content=user_text))
                 self.brain.add_message(Message(role="assistant", content=reply_text))
+                self._log_turn_to_memory(user_text, reply_text, mode=session_mode)
 
                 yield AgentEvent(
                     type="fast_path",
@@ -145,12 +238,24 @@ class VayuAgent:
                 )
                 return
 
-        ollama_tools = self.registry.to_ollama_tools() or None
+        # Pure visual Q&A skips tool schemas (~2000+ tokens saved) unless OS/file/memory actions are requested
+        if images and not _vision_requires_tools(user_text):
+            ollama_tools = None
+        else:
+            ollama_tools = self.registry.to_ollama_tools() or None
+
+        extra_system_context = self._build_turn_system_context(
+            user_text,
+            voice_mode=voice_mode,
+            session_mode=session_mode,
+        )
+
         last_metrics: TurnMetrics | None = None
         had_pending_tools = False
         executed_calls: set[tuple[str, str]] = set()
         executed_side_effects: set[str] = set()
         browser_control_not_open = False
+        reply_parts: list[str] = []
 
         for iteration in range(self.max_iterations):
             if iteration == 0:
@@ -162,18 +267,24 @@ class VayuAgent:
                 }
                 if visual_note is not None:
                     chat_kwargs["visual_note"] = visual_note
+                if extra_system_context is not None:
+                    chat_kwargs["extra_system_context"] = extra_system_context
                 stream = self.brain.chat_stream(**chat_kwargs)
             else:
-                stream = self.brain.continue_stream(
-                    tools=ollama_tools,
-                    think=think,
-                )
+                cont_kwargs: dict[str, Any] = {
+                    "tools": ollama_tools,
+                    "think": think,
+                }
+                if extra_system_context is not None:
+                    cont_kwargs["extra_system_context"] = extra_system_context
+                stream = self.brain.continue_stream(**cont_kwargs)
 
             turn_tool_calls: list[dict[str, Any]] = []
             for event in stream:
                 if event.type == "thinking":
                     yield AgentEvent(type="thinking", text=event.text)
                 elif event.type == "content":
+                    reply_parts.append(event.text)
                     yield AgentEvent(type="content", text=event.text)
                 elif event.type == "tool_call" and event.tool_call is not None:
                     turn_tool_calls.append(event.tool_call)
@@ -265,13 +376,20 @@ class VayuAgent:
 
         # Wrap up with final text-only completion when loop stopped after tool calls
         if had_pending_tools:
-            for event in self.brain.continue_stream(tools=None, think=think):
+            cont_kwargs = {"tools": None, "think": think}
+            if extra_system_context is not None:
+                cont_kwargs["extra_system_context"] = extra_system_context
+            for event in self.brain.continue_stream(**cont_kwargs):
                 if event.type == "thinking":
                     yield AgentEvent(type="thinking", text=event.text)
                 elif event.type == "content":
+                    reply_parts.append(event.text)
                     yield AgentEvent(type="content", text=event.text)
                 elif event.type == "done":
                     last_metrics = event.metrics
+
+        final_reply = "".join(reply_parts)
+        self._log_turn_to_memory(user_text, final_reply, mode=session_mode)
 
         total_elapsed_ms = round((time.perf_counter() - turn_start) * 1000.0, 2)
         yield AgentEvent(

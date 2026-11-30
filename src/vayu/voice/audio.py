@@ -15,6 +15,8 @@ import sounddevice as sd
 SAMPLE_RATE = 16000
 FRAME_SAMPLES = 1280  # 80 ms @ 16 kHz (matches openWakeWord & Silero VAD windows)
 FRAME_DURATION_SEC = FRAME_SAMPLES / SAMPLE_RATE
+DEFAULT_SILENCE_SEC = 0.65
+DEFAULT_MIN_SPEECH_SEC = 0.25
 
 
 @dataclass(frozen=True)
@@ -56,6 +58,16 @@ def compute_rms(frame: np.ndarray) -> float:
         return 0.0
     arr = frame.astype(np.float32, copy=False)
     return float(np.sqrt(np.mean(arr * arr)))
+
+
+def compute_normalized_rms(frame: np.ndarray) -> float:
+    """Compute normalized `[0.0, 1.0]` RMS amplitude for `int16` (or float) audio."""
+    if frame.size == 0:
+        return 0.0
+    if np.issubdtype(frame.dtype, np.floating):
+        arr = np.clip(frame.astype(np.float32, copy=False), -1.0, 1.0)
+        return float(np.sqrt(np.mean(arr * arr)))
+    return min(1.0, compute_rms(frame) / 32768.0)
 
 
 def resample_linear(audio: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
@@ -134,10 +146,12 @@ def record_utterance(
     *,
     sample_rate: int = SAMPLE_RATE,
     frame_samples: int = FRAME_SAMPLES,
-    silence_duration_sec: float = 1.1,
+    silence_duration_sec: float = DEFAULT_SILENCE_SEC,
     max_record_sec: float = 15.0,
     pre_speech_ms: int = 300,
     energy_threshold: float = 450.0,
+    min_speech_sec: float = DEFAULT_MIN_SPEECH_SEC,
+    trim_silence: bool | None = None,
     adaptive: bool = True,
     vad_fn: Callable[[np.ndarray], bool] | None = None,
     stop_event: threading.Event | None = None,
@@ -153,6 +167,8 @@ def record_utterance(
         max_record_sec: Hard ceiling on recorded speech duration.
         pre_speech_ms: Ring buffer length kept before speech onset so first syllables remain intact.
         energy_threshold: Base RMS threshold in int16 units.
+        min_speech_sec: Minimum active speech duration (seconds) to avoid noise-click false triggers.
+        trim_silence: Trim leading/trailing dead silence (defaults to True for live mic capture).
         adaptive: Dynamically adapt noise floor from quiet pre-speech frames.
         vad_fn: Optional VAD predicate `(int16_frame) -> bool`.
         stop_event: Optional event to interrupt capture cleanly (e.g. PTT release).
@@ -166,6 +182,7 @@ def record_utterance(
     pre_frames = max(1, int(round((pre_speech_ms / 1000.0) / frame_sec)))
     max_speech_frames = max(1, int(math.ceil(max_record_sec / frame_sec)))
     max_silence_frames = max(1, int(math.ceil(silence_duration_sec / frame_sec)))
+    min_speech_frames = int(min_speech_sec / frame_sec) if min_speech_sec > 0 else 0
     max_wait_frames = (
         max(1, int(math.ceil(wait_for_speech_timeout_sec / frame_sec)))
         if wait_for_speech_timeout_sec is not None
@@ -177,6 +194,9 @@ def record_utterance(
     speech_started = False
     silence_frames = 0
     wait_frames = 0
+    speech_frame_count = 0
+    first_speech_idx: int | None = None
+    last_speech_idx = 0
     noise_ema: float | None = None
 
     frames = frame_source if frame_source is not None else _iter_mic_frames(
@@ -206,7 +226,10 @@ def record_utterance(
             if is_speech:
                 speech_started = True
                 recorded.extend(ring)
+                first_speech_idx = len(recorded)
                 recorded.append(frame)
+                last_speech_idx = len(recorded) - 1
+                speech_frame_count = 1
                 silence_frames = 0
             else:
                 ring.append(frame)
@@ -217,6 +240,8 @@ def record_utterance(
             recorded.append(frame)
             if is_speech:
                 silence_frames = 0
+                last_speech_idx = len(recorded) - 1
+                speech_frame_count += 1
             else:
                 silence_frames += 1
 
@@ -225,4 +250,13 @@ def record_utterance(
 
     if not speech_started or not recorded:
         return np.empty(0, dtype=np.int16)
+    if min_speech_frames > 0 and speech_frame_count < min_speech_frames:
+        return np.empty(0, dtype=np.int16)
+
+    should_trim = (frame_source is None) if trim_silence is None else bool(trim_silence)
+    if should_trim and first_speech_idx is not None:
+        start_idx = max(0, first_speech_idx - 1)
+        end_idx = min(len(recorded), last_speech_idx + 2)
+        recorded = recorded[start_idx:end_idx]
+
     return np.concatenate(recorded).astype(np.int16, copy=False)

@@ -44,6 +44,7 @@ class PiperTTS:
         self._idle_event.set()
         self._stream_lock = threading.Lock()
         self._active_stream: Any | None = None
+        self._current_output_rms: float = 0.0
         self._first_audio_callback: Callable[[float], None] | None = None
         self._worker_thread: threading.Thread | None = None
         self._shutdown_requested = False
@@ -60,6 +61,11 @@ class PiperTTS:
     @property
     def is_speaking(self) -> bool:
         return not self._idle_event.is_set()
+
+    @property
+    def current_output_rms(self) -> float:
+        """Return live normalized `[0.0, 1.0]` playback RMS amplitude (0.0 when silent)."""
+        return self._current_output_rms if self.is_speaking else 0.0
 
     def preload(self) -> bool:
         """Download (if missing) and load the Piper ONNX voice strictly on CPU."""
@@ -148,6 +154,7 @@ class PiperTTS:
     def stop(self) -> None:
         """Barge-in interrupt: cancel active playback, drain queue, and abort OutputStream."""
         self._stop_event.set()
+        self._current_output_rms = 0.0
         self._drain_queue()
         with self._stream_lock:
             stream = self._active_stream
@@ -210,6 +217,7 @@ class PiperTTS:
             except Exception as exc:
                 _LOGGER.warning("TTS playback error: %s", exc)
             finally:
+                self._current_output_rms = 0.0
                 self._queue.task_done()
                 if self._queue.empty() or self._stop_event.is_set():
                     self._idle_event.set()
@@ -244,12 +252,15 @@ class PiperTTS:
                     if self._stop_event.is_set():
                         break
                     slice_arr = pcm[offset : offset + chunk_samples]
+                    scaled = slice_arr.astype(np.float32) / 32768.0
+                    self._current_output_rms = float(np.sqrt(np.mean(scaled * scaled)))
                     if self._first_audio_callback is not None:
                         cb = self._first_audio_callback
                         self._first_audio_callback = None
                         cb(time.perf_counter())
                     stream.write(slice_arr)
         finally:
+            self._current_output_rms = 0.0
             if stream is not None:
                 with self._stream_lock:
                     if self._active_stream is stream:

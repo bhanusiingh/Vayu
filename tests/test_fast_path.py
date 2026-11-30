@@ -138,6 +138,36 @@ from vayu.core.fast_path import FastPathRouter
             "close_browser_tab",
             {"target": "youtube brave"},
         ),
+        (
+            "remember that my favorite IDE is VS Code",
+            "remember_fact",
+            {"fact": "my favorite IDE is VS Code"},
+        ),
+        (
+            "remember my coffee is black",
+            "remember_fact",
+            {"fact": "my coffee is black"},
+        ),
+        (
+            "yaad rakhna server port 8080 hai",
+            "remember_fact",
+            {"fact": "server port 8080 hai"},
+        ),
+        (
+            "what do you remember about me",
+            "recall_memory",
+            {"query": ""},
+        ),
+        (
+            "show my memory",
+            "recall_memory",
+            {"query": ""},
+        ),
+        (
+            "forget coffee",
+            "forget_fact",
+            {"query": "coffee"},
+        ),
     ],
 )
 def test_fast_path_matches_single_intent_commands(
@@ -178,6 +208,7 @@ def test_fast_path_matches_single_intent_commands(
         "open chrome and open youtube",
         "play lofi on youtube and explain",
         "close whatsapp tab and open youtube",
+        "remember that I use VS Code and open youtube",
         "also open github",
         "",
         "   ",

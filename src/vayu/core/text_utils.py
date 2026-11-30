@@ -89,16 +89,19 @@ class SentenceBuffer:
     blocks (`` ```...``` ``).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, early_first_chunk: bool = False) -> None:
+        self.early_first_chunk = bool(early_first_chunk)
         self._scan_buf: str = ""
         self._prose_buf: str = ""
         self._in_code_block: bool = False
+        self._emitted_count: int = 0
 
     def reset(self) -> None:
         """Clear all buffered state."""
         self._scan_buf = ""
         self._prose_buf = ""
         self._in_code_block = False
+        self._emitted_count = 0
 
     def feed(self, delta: str) -> list[str]:
         """Consume a streamed text delta and return any newly completed sentences."""
@@ -195,8 +198,25 @@ class SentenceBuffer:
                 cleaned = split_for_speech(raw_chunk, code_cue=None)
                 if cleaned and _is_speakable(cleaned):
                     emitted.append(cleaned)
+                    self._emitted_count += 1
                 start = next_start
                 i = next_start
 
-        self._prose_buf = text[start:]
+        remainder = text[start:]
+        if (
+            self.early_first_chunk
+            and self._emitted_count == 0
+            and not emitted
+            and len(remainder.strip()) >= 35
+        ):
+            for clause_match in re.finditer(r"(?:,\s+|;\s+|:\s+|\s+—\s+)", remainder):
+                candidate_raw = remainder[: clause_match.end()]
+                candidate_clean = split_for_speech(candidate_raw, code_cue=None)
+                if len(candidate_clean) >= 35 and _is_speakable(candidate_clean):
+                    emitted.append(candidate_clean)
+                    self._emitted_count += 1
+                    remainder = remainder[clause_match.end() :]
+                    break
+
+        self._prose_buf = remainder
         return emitted

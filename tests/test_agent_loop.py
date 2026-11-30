@@ -351,3 +351,35 @@ def test_agent_stops_browser_control_not_open_loop() -> None:
     assert len(tool_results) == 1
     assert "not currently open" in (tool_results[0].tool_result.output or "").lower()
     assert mock_client.chat.call_args_list[-1].kwargs.get("tools") is None
+
+
+def test_agent_memory_fast_path_persists_across_instances(tmp_path: Path) -> None:
+    from vayu.memory.store import MemoryStore
+
+    db_path = tmp_path / "agent_mem.db"
+    store1 = MemoryStore(db_path)
+    reg1 = build_default_registry(_make_settings(), memory_store=store1)
+    agent1 = VayuAgent(
+        brain=VayuBrain(settings=_make_settings(), client=MagicMock()),
+        registry=reg1,
+        fast_path=FastPathRouter(),
+        memory_store=store1,
+    )
+    ev1 = list(agent1.run_turn("remember that my favorite city is Bengaluru"))
+    assert ev1[0].tool_name == "remember_fact"
+    store1.close()
+    reg1.browser_controller.close()  # type: ignore[attr-defined]
+
+    store2 = MemoryStore(db_path)
+    reg2 = build_default_registry(_make_settings(), memory_store=store2)
+    agent2 = VayuAgent(
+        brain=VayuBrain(settings=_make_settings(), client=MagicMock()),
+        registry=reg2,
+        fast_path=FastPathRouter(),
+        memory_store=store2,
+    )
+    ev2 = list(agent2.run_turn("what do you remember about me"))
+    assert ev2[0].tool_name == "recall_memory"
+    assert "Bengaluru" in ev2[1].text
+    store2.close()
+    reg2.browser_controller.close()  # type: ignore[attr-defined]

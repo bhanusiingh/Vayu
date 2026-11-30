@@ -109,3 +109,14 @@ def test_sentence_buffer_flush_and_reset() -> None:
     buf.feed("Buffered text")
     buf.reset()
     assert buf.flush() == []
+
+
+def test_sentence_buffer_early_first_clause_only_when_enabled() -> None:
+    default_buf = SentenceBuffer()
+    assert default_buf.feed("Checking your Windows desktop folder right now, please wait") == []
+
+    early_buf = SentenceBuffer(early_first_chunk=True)
+    emitted = early_buf.feed("Checking your Windows desktop folder right now, please wait a moment")
+    assert emitted == ["Checking your Windows desktop folder right now,"]
+    assert early_buf.feed(", and more text") == []
+    assert early_buf.flush() == ["please wait a moment, and more text"]

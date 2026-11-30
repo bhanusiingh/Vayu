@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from vayu.config import Settings, get_settings
+from vayu.memory.store import MemoryStore
 from vayu.tools.browser import (
     list_browser_profiles,
     open_in_browser,
@@ -21,6 +22,7 @@ from vayu.tools.filesystem import (
     open_folder,
     read_file,
 )
+from vayu.tools.memory_tools import forget_fact, recall_memory, remember_fact
 from vayu.tools.registry import ToolRegistry
 from vayu.tools.system import (
     get_current_time,
@@ -37,8 +39,9 @@ def build_default_registry(
     settings: Settings | None = None,
     *,
     browser_controller: BrowserController | None = None,
+    memory_store: MemoryStore | None = None,
 ) -> ToolRegistry:
-    """Construct and populate Vayu's default Phase 2 + Phase 4 ToolRegistry."""
+    """Construct and populate Vayu's default Windows, browser, vision, and memory ToolRegistry."""
     cfg = settings or get_settings()
     controller = browser_controller or BrowserController(
         profile_dir=cfg.BROWSER_PROFILE_DIR,
@@ -46,10 +49,12 @@ def build_default_registry(
         headless=cfg.BROWSER_HEADLESS,
         nav_timeout_ms=cfg.BROWSER_NAV_TIMEOUT_MS,
     )
+    active_store = memory_store or MemoryStore(":memory:")
 
     registry = ToolRegistry()
-    # Store reference so CLI / shutdown hooks can cleanly close lazy Playwright browser
+    # Store references so CLI / shutdown hooks can cleanly close lazy Playwright & SQLite store
     registry.browser_controller = controller  # type: ignore[attr-defined]
+    registry.memory_store = active_store  # type: ignore[attr-defined]
 
     registry.register(
         name="open_folder",
@@ -530,6 +535,70 @@ def build_default_registry(
         },
         handler=_send_whatsapp_message,
         requires_confirmation=True,
+    )
+
+    def _remember_fact(fact: str, category: str = "general") -> str:
+        return remember_fact(fact=fact, category=category, store=active_store)
+
+    registry.register(
+        name="remember_fact",
+        description=(
+            "Save a persistent personal fact, preference, or note into long-term SQLite FTS5 memory "
+            "(for example: name, preferred editor, recurring rules, project info)."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "fact": {
+                    "type": "string",
+                    "description": "Fact or preference statement to remember across sessions.",
+                },
+                "category": {
+                    "type": "string",
+                    "description": "Optional short category tag (e.g. 'preferences', 'work', 'general').",
+                },
+            },
+            "required": ["fact"],
+        },
+        handler=_remember_fact,
+    )
+
+    def _recall_memory(query: str = "") -> str:
+        return recall_memory(query=query, store=active_store)
+
+    registry.register(
+        name="recall_memory",
+        description="Search saved persistent facts and archived past conversation snippets via SQLite FTS5.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Keywords or topic to search; leave empty to list recent saved facts.",
+                }
+            },
+            "required": [],
+        },
+        handler=_recall_memory,
+    )
+
+    def _forget_fact(query: str) -> str:
+        return forget_fact(query=query, store=active_store)
+
+    registry.register(
+        name="forget_fact",
+        description="Remove saved fact(s) from persistent memory by numeric ID or descriptive query.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Fact ID (e.g. '2') or text keywords of the fact to forget.",
+                }
+            },
+            "required": ["query"],
+        },
+        handler=_forget_fact,
     )
 
     return registry

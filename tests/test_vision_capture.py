@@ -183,4 +183,63 @@ def test_agent_vision_capture_end_to_end_and_skips_fast_path() -> None:
     assert events[0].vision_source == "screen"
     assert events[1].text == "Looks like a syntax error."
     assert mock_client.chat.call_args.kwargs["messages"][1]["images"] == ["ZmFrZV9zY3JlZW4="]
+    # Pure visual Q&A skips tool schemas for minimal prompt_eval / TTFT
+    assert "tools" not in mock_client.chat.call_args.kwargs
     assert brain.history[0].images is None
+
+
+def test_vision_resolution_presets_screen_hd_and_action_tools(monkeypatch) -> None:
+    cfg = Settings(_env_file=None)
+    assert cfg.VISION_MAX_WIDTH == 960
+    assert cfg.VISION_HD_MAX_WIDTH == 1280
+    assert cfg.VISION_WEBCAM_MAX_WIDTH == 640
+    assert cfg.VISION_JPEG_QUALITY == 82
+
+    recorded_widths: list[tuple[str, int]] = []
+
+    def _fake_capture_by_mode(mode, *, max_width, quality, camera_index, webcam_max_width):
+        eff = min(max_width, webcam_max_width) if mode == "webcam" else max_width
+        recorded_widths.append((mode, eff))
+        return capture.CapturedImage(
+            base64_jpeg="ZmFrZV9zY3JlZW4=",
+            width=eff,
+            height=int(eff * 9 / 16),
+            source=mode,
+            label="Monitor 1",
+            capture_ms=10.0,
+            size_kb=20.0,
+        )
+
+    monkeypatch.setattr("vayu.core.agent.capture_by_mode", _fake_capture_by_mode)
+    mock_client = MagicMock()
+    mock_client.chat.side_effect = [
+        iter(
+            [
+                {"message": {"role": "assistant", "content": "HD text looks sharp."}, "done": False},
+                {"message": {"role": "assistant", "content": ""}, "done": True, "eval_count": 4, "eval_duration": 40_000_000},
+            ]
+        ),
+        iter(
+            [
+                {"message": {"role": "assistant", "content": "Writing fix now."}, "done": False},
+                {"message": {"role": "assistant", "content": ""}, "done": True, "eval_count": 4, "eval_duration": 40_000_000},
+            ]
+        ),
+    ]
+
+    brain = VayuBrain(settings=cfg, client=mock_client)
+    agent = VayuAgent(brain=brain, registry=build_default_registry())
+
+    # 1. /screen-hd captures at 1280px and omits tool schemas for pure Q&A
+    list(agent.run_turn("read tiny text on screen", vision_mode="screen_hd"))
+    assert ("screen", 1280) in recorded_widths
+    assert "tools" not in mock_client.chat.call_args_list[0].kwargs
+
+    # 2. Combined vision + action ("save the fix") retains full tool schemas
+    list(agent.run_turn("look at this error and save the fix to desktop/fix.txt", vision_mode="screen"))
+    assert ("screen", 960) in recorded_widths
+    assert mock_client.chat.call_args_list[1].kwargs.get("tools")
+
+    # 3. Webcam uses 640px preset
+    agent._capture_for_mode("webcam")
+    assert ("webcam", 640) in recorded_widths

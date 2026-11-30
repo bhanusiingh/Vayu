@@ -18,6 +18,7 @@ from vayu.core.brain import VayuBrain
 from vayu.core.diagnostics import GpuResidencyStatus
 from vayu.core.fast_path import FastPathRouter
 from vayu.core.types import AgentEvent
+from vayu.memory.store import MemoryStore
 from vayu.tools import ToolRegistry, build_default_registry
 
 if TYPE_CHECKING:
@@ -77,7 +78,7 @@ def _render_startup_panel(
     grid.add_row("Tools & Router:", f"[cyan]{tool_count} tools + <50ms Fast-Path[/]")
     grid.add_row(
         "Commands:",
-        "[dim]/deep | /screen | /window | /cam | /think on|off | /voice | /ptt | /speak on|off | /devices | /tools | /browser-close | /vram | /clear | /exit[/]",
+        "[dim]/deep | /screen | /screen-hd | /window | /cam | /memory | /remember | /forget | /history | /think on|off | /voice | /ptt | /speak on|off | /tools | /browser-close | /vram | /clear | /exit[/]",
     )
 
     console.print(Panel(grid, title="[bold cyan]Vayu — Local Desktop AI[/]", border_style="cyan"))
@@ -85,6 +86,61 @@ def _render_startup_panel(
         console.print(f"[yellow]Warning:[/] {residency.warning}")
     if residency.error:
         console.print(f"[red]Diagnostics error:[/] {residency.error}")
+
+
+def _render_memory_status(console: Console, store: MemoryStore | None) -> None:
+    """Print persisted SQLite FTS5 facts and lightweight DB telemetry."""
+    if store is None:
+        console.print("[dim]Persistent memory is disabled (MEMORY_ENABLED=false).[/]")
+        return
+    stats = store.get_stats()
+    facts = store.list_facts(limit=30)
+    if not facts:
+        console.print(
+            f"[dim]No saved facts yet (sessions: {stats['sessions']}, "
+            f"messages: {stats['messages']}, db: {stats['db_size_kb']:.1f} KB).[/]"
+        )
+        return
+    table = Table(
+        title=(
+            f"Persistent Memory ({stats['active_facts']} facts | "
+            f"{stats['messages']} archived msgs | {stats['db_size_kb']:.1f} KB)"
+        ),
+        border_style="cyan",
+    )
+    table.add_column("ID", style="bold cyan", justify="right", no_wrap=True)
+    table.add_column("Category", no_wrap=True)
+    table.add_column("Pin", justify="center", no_wrap=True)
+    table.add_column("Fact")
+    for row in facts:
+        table.add_row(
+            str(row["id"]),
+            str(row["category"]),
+            "Yes" if row["pinned"] else "No",
+            str(row["content"]),
+        )
+    console.print(table)
+
+
+def _render_history_search(console: Console, store: MemoryStore | None, query: str) -> None:
+    """Search archived chat messages via FTS5 and render matching snippets."""
+    if store is None:
+        console.print("[dim]Persistent memory is disabled.[/]")
+        return
+    hits = store.search_history(query, limit=8)
+    if not hits:
+        console.print(f"[dim]No archived chat history matched {query!r}.[/]")
+        return
+    table = Table(title=f"Archived History Matches for '{query}'", border_style="cyan")
+    table.add_column("Session", style="bold cyan", justify="right", no_wrap=True)
+    table.add_column("Role", no_wrap=True)
+    table.add_column("Content")
+    for row in hits:
+        snippet = " ".join(str(row["content"]).split())
+        if len(snippet) > 160:
+            snippet = snippet[:157] + "..."
+        table.add_row(str(row["session_id"]), str(row["role"]), snippet)
+    console.print(table)
 
 
 def _render_vram_status(console: Console, residency: GpuResidencyStatus) -> None:
@@ -344,10 +400,16 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     console = Console()
     settings = get_settings()
+    memory_store = MemoryStore(settings.MEMORY_DB_PATH) if settings.MEMORY_ENABLED else None
     brain = VayuBrain(settings=settings)
-    registry = build_default_registry(settings)
+    registry = build_default_registry(settings, memory_store=memory_store)
     browser_controller = getattr(registry, "browser_controller", None)
-    agent = VayuAgent(brain=brain, registry=registry, fast_path=FastPathRouter())
+    agent = VayuAgent(
+        brain=brain,
+        registry=registry,
+        fast_path=FastPathRouter(),
+        memory_store=memory_store,
+    )
     default_think = settings.DEFAULT_THINK
     speak_enabled = False
     voice_session: VoiceSession | None = None
@@ -375,6 +437,8 @@ def main(argv: list[str] | None = None) -> int:
         console.print("\n[dim]Startup cancelled. Exiting Vayu.[/]")
         if browser_controller is not None:
             browser_controller.close()
+        if memory_store is not None:
+            memory_store.close()
         return 0
 
     _render_startup_panel(
@@ -492,9 +556,45 @@ def main(argv: list[str] | None = None) -> int:
                         state_str = "ON" if default_think else "OFF"
                         console.print(f"[cyan]Usage: /think on|off (currently: {state_str})[/]")
                     continue
-                if cmd_lower in ("/screen", "/window", "/cam"):
+                if cmd_lower == "/memory":
+                    _render_memory_status(console, memory_store)
+                    continue
+                if cmd_lower == "/remember":
+                    if not arg_stripped:
+                        console.print("[yellow]Usage: /remember <fact>[/]")
+                        continue
+                    if memory_store is None:
+                        console.print("[dim]Persistent memory is disabled (MEMORY_ENABLED=false).[/]")
+                        continue
+                    saved = memory_store.save_fact(arg_stripped, pinned=True)
+                    console.print(f"[cyan]Remembered [#{saved['id']}]:[/] {saved['content']}")
+                    continue
+                if cmd_lower == "/forget":
+                    if not arg_stripped:
+                        console.print("[yellow]Usage: /forget <id_or_query>[/]")
+                        continue
+                    if memory_store is None:
+                        console.print("[dim]Persistent memory is disabled (MEMORY_ENABLED=false).[/]")
+                        continue
+                    res = memory_store.forget_fact(arg_stripped)
+                    if res["count"] == 0:
+                        console.print(f"[dim]No active saved fact matched {arg_stripped!r}.[/]")
+                    else:
+                        console.print(f"[cyan]Forgot {res['count']} fact(s).[/]")
+                    continue
+                if cmd_lower == "/history":
+                    if not arg_stripped:
+                        console.print("[yellow]Usage: /history <query>[/]")
+                        continue
+                    _render_history_search(console, memory_store, arg_stripped)
+                    continue
+                if cmd_lower in ("/screen", "/screen-hd", "/window", "/cam"):
                     vision_map = {
                         "/screen": ("screen", "Describe what is on my screen and help if you see an error."),
+                        "/screen-hd": (
+                            "screen_hd",
+                            "Describe what is on my screen in detail and help if you see an error.",
+                        ),
                         "/window": ("window", "Describe this active window and help with anything shown."),
                         "/cam": ("webcam", "Describe what you see through the camera."),
                     }
@@ -514,7 +614,8 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     console.print(
                         "[yellow]Unknown command.[/] Available: "
-                        "/deep <prompt>, /screen [q], /window [q], /cam [q], "
+                        "/deep <prompt>, /screen [q], /screen-hd [q], /window [q], /cam [q], "
+                        "/memory, /remember <fact>, /forget <q>, /history <q>, "
                         "/think on|off, /voice, /ptt, /speak on|off, "
                         "/devices, /tools, /browser-close, /vram, /clear, /exit"
                     )
@@ -559,6 +660,11 @@ def main(argv: list[str] | None = None) -> int:
         if voice_session is not None:
             try:
                 voice_session.tts.shutdown()
+            except Exception:
+                pass
+        if memory_store is not None:
+            try:
+                memory_store.close()
             except Exception:
                 pass
 

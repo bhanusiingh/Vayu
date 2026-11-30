@@ -54,15 +54,16 @@ class Settings(BaseSettings):
         description="Sampling temperature for generation.",
     )
 
-    # Phase 3: CPU-only voice settings
+    # Phase 3 / Phase 6: CPU-only voice settings (optimized for i5-13420H latency)
+    # "tiny" cuts CPU STT latency ~2-3x (~250-500 ms); set "base" for higher accuracy.
     STT_MODEL_SIZE: str = Field(
-        default="base",
-        description='faster-whisper CPU model size ("tiny", "base", "small").',
+        default="tiny",
+        description='faster-whisper CPU model size ("tiny" for speed, "base"/"small" for accuracy).',
     )
     STT_CPU_THREADS: int = Field(
-        default=4,
+        default=6,
         ge=1,
-        description="CPU threads allocated to faster-whisper int8 inference.",
+        description="CPU threads allocated to faster-whisper int8 inference (tuned for i5-13420H).",
     )
     TTS_VOICE: str = Field(
         default="en_US-ryan-medium",
@@ -80,11 +81,18 @@ class Settings(BaseSettings):
     )
     WAKE_WORD_ENGINE: str = Field(
         default="vad_keyword",
-        description='Wake word engine: "vad_keyword" (native Vayu via STT) or "openwakeword".',
+        description='Wake word engine: "vad_keyword" (native wake phrases via STT) or "openwakeword".',
     )
     WAKE_WORD_NAME: str = Field(
         default="vayu",
         description='Primary spoken wake word for vad_keyword mode (default: "vayu").',
+    )
+    WAKE_PHRASES: str = Field(
+        default=(
+            "vayu,hey vayu,ok vayu,hi vayu,hello vayu,"
+            "wake up vayu,wake up bro,wake up,hi,hello,hey,uth ja,sun vayu"
+        ),
+        description="Comma-separated start-of-utterance wake phrases (with one-breath command support).",
     )
     WAKE_WORD_MODEL_PATH: str = Field(
         default="models/wakeword/vayu.onnx",
@@ -96,6 +104,16 @@ class Settings(BaseSettings):
         le=1.0,
         description="Confidence threshold for openWakeWord detection.",
     )
+    VOICE_SILENCE_SEC: float = Field(
+        default=0.65,
+        gt=0.1,
+        description="Trailing silence duration (seconds) before ending voice recording.",
+    )
+    VOICE_MIN_SPEECH_SEC: float = Field(
+        default=0.25,
+        ge=0.05,
+        description="Minimum speech duration (seconds) required to accept an utterance.",
+    )
     VOICE_FOLLOWUP_SECONDS: float = Field(
         default=10.0,
         ge=0.0,
@@ -103,7 +121,29 @@ class Settings(BaseSettings):
     )
     VOICE_MIC_BARGE_IN: bool = Field(
         default=False,
-        description="Allow microphone barge-in during playback (recommended with headphones).",
+        description="Allow raw microphone energy barge-in during playback (recommended with headphones).",
+    )
+    VOICE_INTERRUPT_ENABLED: bool = Field(
+        default=True,
+        description="Enable spoken voice interrupt phrases ('shut up', 'stop', 'mute', 'chup') during TTS.",
+    )
+    VOICE_INTERRUPT_PHRASES: str = Field(
+        default=(
+            "shut up,shutup,stop,mute,chup,chup ho ja,chup kar,"
+            "quiet,silence,bas,bas kar,ruko,enough,cancel,band karo"
+        ),
+        description="Comma-separated spoken phrases that cancel Vayu mid-sentence.",
+    )
+    VOICE_INTERRUPT_RMS_RATIO: float = Field(
+        default=1.85,
+        gt=0.5,
+        description="Mic RMS multiplier above speaker-output baseline to trigger interrupt check.",
+    )
+    VOICE_INTERRUPT_MIN_RMS: float = Field(
+        default=0.045,
+        ge=0.001,
+        le=1.0,
+        description="Minimum normalized int16 mic RMS amplitude to evaluate a spoken interrupt.",
     )
     MODELS_DIR: str = Field(
         default="models",
@@ -130,14 +170,24 @@ class Settings(BaseSettings):
         description="Default navigation timeout in milliseconds for Playwright.",
     )
 
-    # Phase 5: Multimodal Vision settings
+    # Phase 5 / Phase 6: Multimodal Vision presets
     VISION_MAX_WIDTH: int = Field(
+        default=960,
+        ge=320,
+        description="Default pixel width for fast screen/window captures sent to qwen3.5:4b.",
+    )
+    VISION_HD_MAX_WIDTH: int = Field(
         default=1280,
         ge=320,
-        description="Maximum pixel width for screen/window captures sent to qwen3.5:4b.",
+        description="High-detail pixel width for `/screen-hd` captures.",
+    )
+    VISION_WEBCAM_MAX_WIDTH: int = Field(
+        default=640,
+        ge=160,
+        description="Default pixel width for fast single-frame webcam captures.",
     )
     VISION_JPEG_QUALITY: int = Field(
-        default=85,
+        default=82,
         ge=30,
         le=100,
         description="JPEG compression quality for vision captures.",
@@ -146,6 +196,26 @@ class Settings(BaseSettings):
         default=0,
         ge=0,
         description="Default OpenCV webcam index.",
+    )
+
+    # Phase 6: Zero-VRAM Persistent SQLite FTS5 Memory settings
+    MEMORY_ENABLED: bool = Field(
+        default=True,
+        description="Enable SQLite WAL + FTS5 persistent long-term memory.",
+    )
+    MEMORY_DB_PATH: str = Field(
+        default="data/vayu_memory.db",
+        description="Path to local SQLite FTS5 memory database.",
+    )
+    MEMORY_MAX_PINNED_FACTS: int = Field(
+        default=8,
+        ge=0,
+        description="Maximum pinned facts injected per prompt.",
+    )
+    MEMORY_MAX_INJECT_CHARS: int = Field(
+        default=1200,
+        ge=0,
+        description="Hard character ceiling on injected memory context block.",
     )
 
 

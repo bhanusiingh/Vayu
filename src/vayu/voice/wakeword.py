@@ -31,55 +31,116 @@ _VAYU_PHONETIC_VARIANTS = frozenset(
         "bio",
     }
 )
-_GREETING_PREFIXES = frozenset({"hey", "ok", "okay", "hi", "hello", "yo", "oye", "bhai", "sun"})
-_TOKEN_STRIP_RE = re.compile(r"^[\W_]+|[\W_]+$")
+DEFAULT_WAKE_PHRASES: tuple[str, ...] = (
+    "vayu",
+    "hey vayu",
+    "ok vayu",
+    "hi vayu",
+    "hello vayu",
+    "wake up vayu",
+    "wake up bro",
+    "wake up",
+    "hi",
+    "hello",
+    "hey",
+    "uth ja",
+    "sun vayu",
+)
+_LEADING_PUNCT_RE = re.compile(r"^[\W_]+")
+
+
+def parse_wake_phrases(
+    raw: str | list[str] | tuple[str, ...] | None,
+) -> tuple[str, ...]:
+    """Parse comma-separated or sequence wake phrases into a normalized deduplicated tuple."""
+    if raw is None:
+        return DEFAULT_WAKE_PHRASES
+    items = raw.split(",") if isinstance(raw, str) else list(raw)
+    seen: list[str] = []
+    for item in items:
+        norm = " ".join(item.strip().lower().split())
+        if norm and norm not in seen:
+            seen.append(norm)
+    return tuple(seen) if seen else DEFAULT_WAKE_PHRASES
+
+
+def _expand_wake_variants(
+    wake_phrases: tuple[str, ...],
+    wake_word: str = "vayu",
+) -> list[tuple[re.Pattern[str], str]]:
+    """Build start-of-utterance whole-word regexes ordered longest-phrase-first."""
+    base_word = wake_word.strip().lower() or "vayu"
+    variants: list[tuple[int, int, str, str]] = []
+
+    def _add_variant(surface: str, canonical: str) -> None:
+        tokens = surface.split()
+        if not tokens:
+            return
+        variants.append((len(tokens), len(surface), surface, canonical))
+
+    seen_surfaces: set[str] = set()
+    for phrase in wake_phrases:
+        tokens = phrase.split()
+        if not tokens:
+            continue
+        if phrase not in seen_surfaces:
+            seen_surfaces.add(phrase)
+            _add_variant(phrase, phrase)
+
+        # Retain phonetic Whisper substitutions only for the 'vayu' wake word token
+        if base_word == "vayu" and "vayu" in tokens:
+            for alt in sorted(_VAYU_PHONETIC_VARIANTS):
+                alt_tokens = [alt if t == "vayu" else t for t in tokens]
+                alt_surface = " ".join(alt_tokens)
+                if alt_surface not in seen_surfaces:
+                    seen_surfaces.add(alt_surface)
+                    _add_variant(alt_surface, phrase)
+
+    # Longest phrase first (more words, then more characters)
+    variants.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    compiled: list[tuple[re.Pattern[str], str]] = []
+    for _tok_cnt, _char_len, surface, canonical in variants:
+        parts = [re.escape(tok) for tok in surface.split()]
+        joined = r"(?:,\s*|\s+)".join(parts)
+        pattern = re.compile(rf"^(?:{joined})(?=$|[\W_])", re.IGNORECASE)
+        compiled.append((pattern, canonical))
+    return compiled
 
 
 def extract_wake_command(
     text: str,
+    wake_phrases: list[str] | tuple[str, ...] | None = None,
+    *,
     wake_word: str = "vayu",
-) -> tuple[bool, str]:
-    """Detect wake word (with phonetic STT variants) and split any one-breath command.
+) -> tuple[str | None, str]:
+    """Detect start-of-utterance wake phrase (longest first) and split any inline command.
 
-    Returns `(matched, remaining_command)`. For example:
-    - `"Vayu, open YouTube"` -> `(True, "open YouTube")`
-    - `"Hey Vayu"` -> `(True, "")`
-    - `"open chrome"` -> `(False, "")`
+    Returns `(matched_phrase, remaining_command)`, or `(None, "")` when not matched.
+    Examples:
+    - `"Hi"` -> `("hi", "")`
+    - `"Hi Vayu, open YouTube"` -> `("hi vayu", "open YouTube")`
+    - `"this is high quality"` -> `(None, "")`
     """
     raw = " ".join(text.strip().split())
-    if not raw:
-        return False, ""
+    cleaned = _LEADING_PUNCT_RE.sub("", raw).strip()
+    if not cleaned:
+        return None, ""
 
-    variants = set(_VAYU_PHONETIC_VARIANTS) if wake_word.lower() == "vayu" else {wake_word.lower()}
-    variants.add(wake_word.lower())
+    phrases = parse_wake_phrases(wake_phrases) if wake_phrases is not None else DEFAULT_WAKE_PHRASES
+    for pattern, canonical in _expand_wake_variants(phrases, wake_word=wake_word):
+        m = pattern.match(cleaned)
+        if m:
+            remainder = cleaned[m.end() :].lstrip(" ,:;-.!?").strip()
+            return canonical, remainder
 
-    words = raw.split(" ")
-    cleaned_words = [_TOKEN_STRIP_RE.sub("", w).lower() for w in words]
-
-    # Look for wake word at position 0, or preceded by greetings within first 3 words
-    for idx, tok in enumerate(cleaned_words[:3]):
-        if tok in variants:
-            prefix_tokens = [t for t in cleaned_words[:idx] if t]
-            if not prefix_tokens or all(t in _GREETING_PREFIXES for t in prefix_tokens):
-                remainder = " ".join(words[idx + 1 :]).lstrip(",:;-.!? ").strip()
-                return True, remainder
-
-    # Fallback: wake word mentioned anywhere in short utterance (e.g., "can you vayu ...")
-    for idx, tok in enumerate(cleaned_words):
-        if tok in variants:
-            before = " ".join(words[:idx]).strip(" ,:;-.!?")
-            after = " ".join(words[idx + 1 :]).strip(" ,:;-.!?")
-            combined = " ".join(p for p in (after, before) if p).strip()
-            return True, combined if after else ""
-
-    return False, ""
+    return None, ""
 
 
 class VayuKeywordWakeDetector:
-    """Native 'Vayu' wake detector using lightweight CPU VAD + FasterWhisperSTT.
+    """Native multi-phrase wake detector using lightweight CPU VAD + FasterWhisperSTT.
 
-    Supports both bare wake calls (`"Hey Vayu"`) and one-breath commands
-    (`"Vayu, open YouTube"` -> returns `("vayu", "open YouTube")`).
+    Supports both bare wake calls (`"Hey Vayu"`, `"Hi"`, `"Wake up bro"`) and one-breath
+    commands (`"Hi Vayu, open YouTube"` -> returns `("hi vayu", "open YouTube")`).
     """
 
     def __init__(
@@ -87,15 +148,21 @@ class VayuKeywordWakeDetector:
         stt: FasterWhisperSTT,
         *,
         wake_word_name: str = "vayu",
+        wake_phrases: str | list[str] | tuple[str, ...] | None = None,
         vad_threshold: float = 0.5,
         energy_threshold: float = 450.0,
+        silence_duration_sec: float = 0.55,
+        min_speech_sec: float = 0.25,
         cooldown_sec: float = 1.2,
         record_fn: Callable[..., np.ndarray] | None = None,
     ) -> None:
         self.stt = stt
         self.wake_word_name = wake_word_name.strip().lower() or "vayu"
+        self.wake_phrases = parse_wake_phrases(wake_phrases)
         self.vad_threshold = float(vad_threshold)
         self.energy_threshold = float(energy_threshold)
+        self.silence_duration_sec = float(silence_duration_sec)
+        self.min_speech_sec = float(min_speech_sec)
         self.cooldown_sec = float(cooldown_sec)
         self.record_fn = record_fn or record_utterance
 
@@ -126,14 +193,15 @@ class VayuKeywordWakeDetector:
             self._vad = None
 
         self.degraded = False
+        sample_phrases = ", ".join(f"'{p}'" for p in self.wake_phrases[:5])
         self.status_message = (
-            f"Wake word active: 'Hey {self.wake_word_name.title()}' / '{self.wake_word_name.title()}' "
-            f"(native {vad_label} + STT, supports one-breath commands like 'Vayu, open YouTube')."
+            f"Wake phrases active ({len(self.wake_phrases)}: {sample_phrases}, ...; "
+            f"native {vad_label} + STT, supports one-breath commands)."
         )
         return True
 
     def process_utterance_audio(self, audio_int16: np.ndarray) -> tuple[str, str] | None:
-        """Transcribe a short captured speech burst and return `(wake_word, inline_cmd)` if matched."""
+        """Transcribe a short captured speech burst and return `(matched_phrase, inline_cmd)` if matched."""
         if audio_int16.size < 1600:
             return None
 
@@ -142,10 +210,14 @@ class VayuKeywordWakeDetector:
             return None
 
         res = self.stt.transcribe(audio_int16)
-        matched, inline_cmd = extract_wake_command(res.text, wake_word=self.wake_word_name)
-        if matched:
+        matched_phrase, inline_cmd = extract_wake_command(
+            res.text,
+            wake_phrases=self.wake_phrases,
+            wake_word=self.wake_word_name,
+        )
+        if matched_phrase is not None:
             self._last_trigger_at = now
-            return (self.wake_word_name, inline_cmd)
+            return (matched_phrase, inline_cmd)
         return None
 
     def wait_for_wake_word(
@@ -154,7 +226,7 @@ class VayuKeywordWakeDetector:
         stop_event: threading.Event | None = None,
         frame_source: Iterable[np.ndarray] | None = None,
     ) -> tuple[str, str] | None:
-        """Listen at low CPU until the 'Vayu' wake word (with optional command) is spoken."""
+        """Listen at low CPU until any configured wake phrase (with optional command) is spoken."""
         if not self.stt.is_loaded:
             self.load()
 
@@ -173,10 +245,12 @@ class VayuKeywordWakeDetector:
 
         while stop_event is None or not stop_event.is_set():
             audio = self.record_fn(
-                silence_duration_sec=0.45,
+                silence_duration_sec=self.silence_duration_sec,
                 max_record_sec=4.0,
                 pre_speech_ms=240,
                 energy_threshold=self.energy_threshold,
+                min_speech_sec=self.min_speech_sec,
+                trim_silence=True,
                 vad_fn=vad_fn,
                 stop_event=stop_event,
                 wait_for_speech_timeout_sec=1.5 if frame_source is None else None,

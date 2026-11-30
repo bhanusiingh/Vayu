@@ -27,6 +27,9 @@ htmlcov/
 # Local downloaded voice / wakeword model binaries
 models/
 
+# Persistent SQLite FTS5 memory DB
+data/
+
 # Persistent Playwright browser session profile
 .vayu_browser_profile/
 
