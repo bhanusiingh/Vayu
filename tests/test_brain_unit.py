@@ -150,7 +150,11 @@ def test_chat_stream_parses_tool_calls_from_objects_and_dicts() -> None:
     assert len(tool_events) == 2
     assert tool_events[0].tool_call == {"name": "get_time", "arguments": {"tz": "Asia/Kolkata"}}
     assert tool_events[1].tool_call == {"name": "open_app", "arguments": {"app": "notepad"}}
-    assert registry.execute("get_time", tool_events[0].tool_call["arguments"]) == "time(Asia/Kolkata)"
+    exec_result = registry.execute("get_time", tool_events[0].tool_call["arguments"])
+    assert exec_result.success is True
+    assert exec_result.output == "time(Asia/Kolkata)"
+    unknown_result = registry.execute("nonexistent", {})
+    assert unknown_result.success is False
     assert mock_client.chat.call_args.kwargs["tools"] == registry.to_ollama_tools()
 
 

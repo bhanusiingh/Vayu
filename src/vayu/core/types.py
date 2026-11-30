@@ -67,13 +67,17 @@ class StreamEvent(BaseModel):
 
 
 class ToolSpec(BaseModel):
-    """Declarative specification for a callable desktop/system tool (Phase 2+)."""
+    """Declarative specification for a callable desktop/system tool."""
 
     name: str = Field(min_length=1)
     description: str = Field(min_length=1)
     parameters: dict[str, Any] = Field(
         default_factory=lambda: {"type": "object", "properties": {}, "required": []},
         description="JSON Schema object describing the tool arguments.",
+    )
+    requires_confirmation: bool = Field(
+        default=False,
+        description="Whether execution requires explicit interactive user confirmation.",
     )
 
     def to_ollama_tool(self) -> dict[str, Any]:
@@ -86,3 +90,27 @@ class ToolSpec(BaseModel):
                 "parameters": self.parameters,
             },
         }
+
+
+class ToolExecutionResult(BaseModel):
+    """Structured outcome returned by `ToolRegistry.execute`."""
+
+    tool_name: str
+    success: bool
+    output: str = ""
+    data: Any = None
+    error: str | None = None
+    cancelled: bool = False
+
+
+class AgentEvent(BaseModel):
+    """High-level event emitted by `VayuAgent.run_turn`."""
+
+    type: Literal["fast_path", "thinking", "content", "tool_start", "tool_result", "done"]
+    text: str = ""
+    tool_name: str | None = None
+    tool_args: dict[str, Any] | None = None
+    tool_result: ToolExecutionResult | None = None
+    latency_ms: float | None = None
+    metrics: TurnMetrics | None = None
+    used_fast_path: bool = False

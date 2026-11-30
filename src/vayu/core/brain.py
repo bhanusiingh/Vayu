@@ -231,14 +231,21 @@ class VayuBrain:
             tools=tools,
             think=think,
         )
-        acc = _TurnAccumulator(start_time=time.perf_counter())
-        stream = self.client.chat(**chat_kwargs)
-        for chunk in stream:
-            for event in acc.process_chunk(chunk):
-                yield event
+        yield from self._run_sync_stream(chat_kwargs, user_msg=user_msg)
 
-        self._commit_turn(user_msg, acc.build_assistant_message())
-        yield acc.build_done_event()
+    def continue_stream(
+        self,
+        tools: list[dict[str, Any]] | None = None,
+        think: bool | None = None,
+    ) -> Iterator[StreamEvent]:
+        """Continue streaming from existing history (used after appending tool outputs)."""
+        _, chat_kwargs = self._prepare_chat_call(
+            user_text=None,
+            images=None,
+            tools=tools,
+            think=think,
+        )
+        yield from self._run_sync_stream(chat_kwargs, user_msg=None)
 
     async def achat_stream(
         self,
@@ -254,6 +261,45 @@ class VayuBrain:
             tools=tools,
             think=think,
         )
+        async for event in self._run_async_stream(chat_kwargs, user_msg=user_msg):
+            yield event
+
+    async def acontinue_stream(
+        self,
+        tools: list[dict[str, Any]] | None = None,
+        think: bool | None = None,
+    ) -> AsyncIterator[StreamEvent]:
+        """Async continuation from existing history after appending tool outputs."""
+        _, chat_kwargs = self._prepare_chat_call(
+            user_text=None,
+            images=None,
+            tools=tools,
+            think=think,
+        )
+        async for event in self._run_async_stream(chat_kwargs, user_msg=None):
+            yield event
+
+    def _run_sync_stream(
+        self,
+        chat_kwargs: dict[str, Any],
+        *,
+        user_msg: Message | None,
+    ) -> Iterator[StreamEvent]:
+        acc = _TurnAccumulator(start_time=time.perf_counter())
+        stream = self.client.chat(**chat_kwargs)
+        for chunk in stream:
+            for event in acc.process_chunk(chunk):
+                yield event
+
+        self._commit_turn(user_msg, acc.build_assistant_message())
+        yield acc.build_done_event()
+
+    async def _run_async_stream(
+        self,
+        chat_kwargs: dict[str, Any],
+        *,
+        user_msg: Message | None,
+    ) -> AsyncIterator[StreamEvent]:
         acc = _TurnAccumulator(start_time=time.perf_counter())
         stream = await self.async_client.chat(**chat_kwargs)
         async for chunk in stream:
@@ -266,18 +312,19 @@ class VayuBrain:
     def _prepare_chat_call(
         self,
         *,
-        user_text: str,
+        user_text: str | None,
         images: list[str] | None,
         tools: list[dict[str, Any]] | None,
         think: bool | None,
-    ) -> tuple[Message, dict[str, Any]]:
+    ) -> tuple[Message | None, dict[str, Any]]:
         use_think = self.settings.DEFAULT_THINK if think is None else think
-        user_msg = Message(role="user", content=user_text, images=images)
+        user_msg = Message(role="user", content=user_text, images=images) if user_text is not None else None
 
         messages: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
         for msg in self.history:
             messages.append(msg.to_ollama_dict())
-        messages.append(user_msg.to_ollama_dict())
+        if user_msg is not None:
+            messages.append(user_msg.to_ollama_dict())
 
         chat_kwargs: dict[str, Any] = {
             "model": self.settings.MODEL_NAME,
@@ -295,8 +342,9 @@ class VayuBrain:
 
         return user_msg, chat_kwargs
 
-    def _commit_turn(self, user_msg: Message, assistant_msg: Message) -> None:
-        self.history.append(user_msg)
+    def _commit_turn(self, user_msg: Message | None, assistant_msg: Message) -> None:
+        if user_msg is not None:
+            self.history.append(user_msg)
         self.history.append(assistant_msg)
         self._trim_history()
 

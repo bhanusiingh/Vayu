@@ -1,0 +1,221 @@
+"""Unit tests for `VayuAgent` multi-step tool loop, fast-path bypass, and safety confirmations."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from vayu.config import Settings
+from vayu.core.agent import VayuAgent
+from vayu.core.brain import VayuBrain
+from vayu.core.fast_path import FastPathRouter
+from vayu.tools import build_default_registry
+
+
+def _make_settings() -> Settings:
+    return Settings(
+        _env_file=None,
+        OLLAMA_HOST="http://127.0.0.1:11434",
+        MODEL_NAME="qwen3.5:4b",
+        NUM_CTX=16384,
+        KEEP_ALIVE="-1",
+        DEFAULT_THINK=False,
+        MAX_HISTORY_TURNS=16,
+        TEMPERATURE=0.4,
+    )
+
+
+def test_agent_fast_path_bypasses_llm_and_syncs_history() -> None:
+    mock_client = MagicMock()
+    brain = VayuBrain(settings=_make_settings(), client=mock_client)
+    registry = build_default_registry()
+    agent = VayuAgent(brain=brain, registry=registry, fast_path=FastPathRouter())
+
+    events = list(agent.run_turn("what time is it"))
+
+    assert [e.type for e in events] == ["fast_path", "content", "done"]
+    assert events[0].tool_name == "get_current_time"
+    assert events[2].used_fast_path is True
+    assert events[2].latency_ms is not None and events[2].latency_ms < 50.0
+    mock_client.chat.assert_not_called()
+
+    # History stays synchronized for follow-up LLM turns
+    assert len(brain.history) == 2
+    assert brain.history[0].role == "user" and brain.history[0].content == "what time is it"
+    assert brain.history[1].role == "assistant" and len(brain.history[1].content) > 0
+
+
+def test_agent_skips_fast_path_for_deep_think_or_images() -> None:
+    mock_client = MagicMock()
+    mock_client.chat.return_value = iter(
+        [
+            {"message": {"role": "assistant", "thinking": "Checking...", "content": "Now."}, "done": False},
+            {"message": {"role": "assistant", "content": ""}, "done": True, "eval_count": 2, "eval_duration": 20_000_000},
+        ]
+    )
+    brain = VayuBrain(settings=_make_settings(), client=mock_client)
+    agent = VayuAgent(brain=brain, registry=build_default_registry(), fast_path=FastPathRouter())
+
+    events = list(agent.run_turn("what time is it", think=True))
+    assert any(e.type == "thinking" for e in events)
+    assert events[-1].used_fast_path is False
+    mock_client.chat.assert_called_once()
+
+
+def test_agent_multistep_tool_chaining_creates_and_reads_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+
+    mock_client = MagicMock()
+    mock_client.chat.side_effect = [
+        # Step 1: model emits create_and_write_file
+        iter(
+            [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "function": {
+                                    "name": "create_and_write_file",
+                                    "arguments": {
+                                        "file_path": "desktop/bs.cpp",
+                                        "content": "// binary search",
+                                    },
+                                }
+                            }
+                        ],
+                    },
+                    "done": False,
+                },
+                {"message": {"role": "assistant", "content": ""}, "done": True, "eval_count": 10, "eval_duration": 100_000_000},
+            ]
+        ),
+        # Step 2: model emits read_file to verify
+        iter(
+            [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": {"file_path": "desktop/bs.cpp"},
+                                }
+                            }
+                        ],
+                    },
+                    "done": False,
+                },
+                {"message": {"role": "assistant", "content": ""}, "done": True, "eval_count": 8, "eval_duration": 80_000_000},
+            ]
+        ),
+        # Step 3: final user response
+        iter(
+            [
+                {"message": {"role": "assistant", "content": "Created and verified desktop/bs.cpp."}, "done": False},
+                {"message": {"role": "assistant", "content": ""}, "done": True, "eval_count": 6, "eval_duration": 60_000_000},
+            ]
+        ),
+    ]
+
+    brain = VayuBrain(settings=_make_settings(), client=mock_client)
+    agent = VayuAgent(brain=brain, registry=build_default_registry(), fast_path=FastPathRouter())
+
+    events = list(agent.run_turn("Create desktop/bs.cpp with binary search and read it back"))
+
+    tool_results = [e for e in events if e.type == "tool_result"]
+    assert [e.tool_name for e in tool_results] == ["create_and_write_file", "read_file"]
+    assert tool_results[0].tool_result is not None and tool_results[0].tool_result.success is True
+    assert tool_results[1].tool_result is not None and tool_results[1].tool_result.output == "// binary search"
+
+    final_text = "".join(e.text for e in events if e.type == "content")
+    assert final_text == "Created and verified desktop/bs.cpp."
+
+    # Verify history carries user -> assistant(tc) -> tool -> assistant(tc) -> tool -> assistant
+    roles = [m.role for m in brain.history]
+    assert roles == ["user", "assistant", "tool", "assistant", "tool", "assistant"]
+    assert brain.history[2].tool_name == "create_and_write_file"
+    assert brain.history[4].tool_name == "read_file"
+
+
+def test_agent_confirmation_accept_and_reject(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    target = tmp_path / "Desktop" / "sample.txt"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("keep me", encoding="utf-8")
+
+    trash_mock = MagicMock()
+    monkeypatch.setattr("vayu.tools.filesystem.send2trash", trash_mock)
+
+    def _mock_delete_turn():
+        return [
+            iter(
+                [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {"function": {"name": "delete_path", "arguments": {"path": "desktop/sample.txt"}}}
+                            ],
+                        },
+                        "done": False,
+                    },
+                    {"message": {"role": "assistant", "content": ""}, "done": True, "eval_count": 4, "eval_duration": 40_000_000},
+                ]
+            ),
+            iter(
+                [
+                    {"message": {"role": "assistant", "content": "Done."}, "done": False},
+                    {"message": {"role": "assistant", "content": ""}, "done": True, "eval_count": 2, "eval_duration": 20_000_000},
+                ]
+            ),
+        ]
+
+    # 1. Rejection path
+    mock_client_reject = MagicMock()
+    mock_client_reject.chat.side_effect = _mock_delete_turn()
+    agent_reject = VayuAgent(
+        brain=VayuBrain(settings=_make_settings(), client=mock_client_reject),
+        registry=build_default_registry(),
+    )
+    events_reject = list(
+        agent_reject.run_turn(
+            "delete desktop/sample.txt",
+            confirm_callback=lambda name, args: False,
+        )
+    )
+    res_reject = [e for e in events_reject if e.type == "tool_result"][0].tool_result
+    assert res_reject is not None
+    assert res_reject.cancelled is True
+    assert res_reject.output == "Action cancelled by user."
+    trash_mock.assert_not_called()
+
+    # 2. Acceptance path
+    mock_client_accept = MagicMock()
+    mock_client_accept.chat.side_effect = _mock_delete_turn()
+    agent_accept = VayuAgent(
+        brain=VayuBrain(settings=_make_settings(), client=mock_client_accept),
+        registry=build_default_registry(),
+    )
+    events_accept = list(
+        agent_accept.run_turn(
+            "delete desktop/sample.txt",
+            confirm_callback=lambda name, args: True,
+        )
+    )
+    res_accept = [e for e in events_accept if e.type == "tool_result"][0].tool_result
+    assert res_accept is not None
+    assert res_accept.success is True
+    trash_mock.assert_called_once_with(str(target.resolve()))
