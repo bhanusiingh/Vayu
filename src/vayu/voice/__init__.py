@@ -1,1 +1,44 @@
-"""Voice pipeline package (Phase 3: wake word, STT, streaming TTS)."""
+"""CPU-only local voice pipeline: audio capture, STT, Piper TTS, wake word, and session loop."""
+
+from vayu.voice.audio import (
+    FRAME_SAMPLES,
+    SAMPLE_RATE,
+    AudioDeviceInfo,
+    compute_rms,
+    generate_chime_pcm,
+    list_audio_devices,
+    play_chime,
+    record_utterance,
+    resample_linear,
+)
+from vayu.voice.session import (
+    VoiceSession,
+    VoiceTurnSummary,
+    is_standby_phrase,
+    parse_spoken_confirmation,
+    poll_windows_barge_in_key,
+)
+from vayu.voice.stt import FasterWhisperSTT, TranscriptionResult
+from vayu.voice.tts import PiperTTS
+from vayu.voice.wakeword import WakeWordDetector
+
+__all__ = [
+    "AudioDeviceInfo",
+    "FRAME_SAMPLES",
+    "FasterWhisperSTT",
+    "PiperTTS",
+    "SAMPLE_RATE",
+    "TranscriptionResult",
+    "VoiceSession",
+    "VoiceTurnSummary",
+    "WakeWordDetector",
+    "compute_rms",
+    "generate_chime_pcm",
+    "is_standby_phrase",
+    "list_audio_devices",
+    "parse_spoken_confirmation",
+    "play_chime",
+    "poll_windows_barge_in_key",
+    "record_utterance",
+    "resample_linear",
+]

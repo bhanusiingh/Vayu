@@ -24,6 +24,9 @@ ENV/
 .coverage
 htmlcov/
 
+# Local downloaded voice / wakeword model binaries
+models/
+
 # IDE & OS
 .vscode/
 .idea/

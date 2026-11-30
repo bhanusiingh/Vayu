@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rich.console import Console
 from rich.panel import Panel
@@ -18,6 +19,9 @@ from vayu.core.diagnostics import GpuResidencyStatus
 from vayu.core.fast_path import FastPathRouter
 from vayu.core.types import AgentEvent
 from vayu.tools import ToolRegistry, build_default_registry
+
+if TYPE_CHECKING:
+    from vayu.voice.session import VoiceSession
 
 
 def _safe_glyph(console: Console, glyph: str, fallback: str) -> str:
@@ -51,6 +55,7 @@ def _render_startup_panel(
     residency: GpuResidencyStatus,
     think_enabled: bool,
     tool_count: int,
+    speak_enabled: bool = False,
 ) -> None:
     """Display Vayu's startup configuration, tools count, and GPU residency summary."""
     grid = Table.grid(padding=(0, 2))
@@ -62,15 +67,17 @@ def _render_startup_panel(
         ctx_info += f" [dim](server reported {residency.context_length:,})[/]"
 
     think_label = "[magenta]ON[/]" if think_enabled else "[green]OFF (instant TTFT)[/]"
+    speak_label = "[cyan]ON[/]" if speak_enabled else "[dim]OFF[/]"
 
     grid.add_row("Model:", f"[bold white]{settings.MODEL_NAME}[/]")
     grid.add_row("VRAM Residency:", _format_vram_badge(residency))
     grid.add_row("Context Window:", ctx_info)
     grid.add_row("Think Mode:", think_label)
+    grid.add_row("Speak Output:", speak_label)
     grid.add_row("Tools & Router:", f"[cyan]{tool_count} tools + <50ms Fast-Path[/]")
     grid.add_row(
         "Commands:",
-        "[dim]/deep <prompt> | /think on|off | /tools | /vram | /clear | /exit[/]",
+        "[dim]/deep | /think on|off | /voice | /ptt | /speak on|off | /devices | /tools | /vram | /clear | /exit[/]",
     )
 
     console.print(Panel(grid, title="[bold cyan]Vayu — Local Desktop AI[/]", border_style="cyan"))
@@ -117,6 +124,44 @@ def _render_tools_table(console: Console, registry: ToolRegistry) -> None:
     console.print(table)
 
 
+def _render_audio_devices(console: Console) -> None:
+    """Lazy-import audio device enumeration and print detected mics/speakers."""
+    from vayu.voice.audio import list_audio_devices
+
+    devices = list_audio_devices()
+    table = Table(title=f"Windows Audio Devices ({len(devices)})", border_style="cyan")
+    table.add_column("ID", style="bold cyan", justify="right", no_wrap=True)
+    table.add_column("Type", no_wrap=True)
+    table.add_column("Default", justify="center", no_wrap=True)
+    table.add_column("Sample Rate", justify="right", no_wrap=True)
+    table.add_column("Device Name")
+
+    for dev in devices:
+        roles = []
+        if dev.max_input_channels > 0:
+            roles.append(f"Mic ({dev.max_input_channels}ch)")
+        if dev.max_output_channels > 0:
+            roles.append(f"Speaker ({dev.max_output_channels}ch)")
+        if not roles:
+            continue
+
+        defaults = []
+        if dev.is_default_input:
+            defaults.append("In")
+        if dev.is_default_output:
+            defaults.append("Out")
+
+        table.add_row(
+            str(dev.index),
+            " / ".join(roles),
+            "[green]" + "+".join(defaults) + "[/]" if defaults else "[dim]-[/]",
+            f"{dev.default_samplerate:.0f} Hz",
+            dev.name,
+        )
+
+    console.print(table)
+
+
 def _prompt_tool_confirmation(console: Console, tool_name: str, tool_args: dict[str, Any]) -> bool:
     """Ask the user for interactive confirmation before running a destructive tool."""
     args_str = json.dumps(tool_args, ensure_ascii=False)
@@ -143,8 +188,24 @@ def _stream_agent_turn(
     user_text: str,
     *,
     think: bool,
+    voice_session: VoiceSession | None = None,
+    speak_enabled: bool = False,
 ) -> AgentEvent | None:
-    """Run a full agent turn, streaming tokens and inline tool activity to the terminal."""
+    """Run a full agent turn, streaming tokens, tool activity, and optional TTS."""
+    if speak_enabled and voice_session is not None:
+        events_list: list[AgentEvent] = []
+
+        def _confirm(name: str, args: dict[str, Any]) -> bool:
+            return _prompt_tool_confirmation(console, name, args)
+
+        def _capture_events():
+            for ev in agent.run_turn(user_text=user_text, think=think, confirm_callback=_confirm):
+                events_list.append(ev)
+                yield ev
+
+        voice_session.stream_agent_with_tts(_capture_events(), render_text=True)
+        return events_list[-1] if events_list else None
+
     started_thinking = False
     started_content = False
     done_event: AgentEvent | None = None
@@ -230,14 +291,46 @@ def _print_turn_footer(
         console.print(f"[yellow]Warning:[/] {residency.warning}")
 
 
-def main() -> int:
+def _get_or_create_voice_session(
+    voice_session: VoiceSession | None,
+    agent: VayuAgent,
+    settings: Settings,
+    console: Console,
+) -> VoiceSession:
+    if voice_session is not None:
+        return voice_session
+    from vayu.voice.session import VoiceSession
+
+    return VoiceSession(agent=agent, settings=settings, console=console)
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="vayu", description="Vayu Local Desktop AI")
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--voice",
+        action="store_true",
+        help="Start directly in hands-free Wake-Word + Voice mode.",
+    )
+    mode_group.add_argument(
+        "--ptt",
+        action="store_true",
+        help="Start directly in Push-to-Talk voice mode.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
     """Run the Vayu interactive CLI."""
+    args = _parse_args(argv)
     console = Console()
     settings = get_settings()
     brain = VayuBrain(settings=settings)
     registry = build_default_registry()
     agent = VayuAgent(brain=brain, registry=registry, fast_path=FastPathRouter())
     default_think = settings.DEFAULT_THINK
+    speak_enabled = False
+    voice_session: VoiceSession | None = None
 
     with console.status(f"[cyan]Checking Ollama at {settings.OLLAMA_HOST}...[/]"):
         health = diagnostics.check_ollama_health(settings.OLLAMA_HOST, settings.MODEL_NAME)
@@ -258,83 +351,154 @@ def main() -> int:
             console.print(f"[red]Warmup failed:[/] {exc}")
             return 1
 
-    _render_startup_panel(console, settings, residency, default_think, len(registry))
+    _render_startup_panel(
+        console,
+        settings,
+        residency,
+        default_think,
+        len(registry),
+        speak_enabled=speak_enabled,
+    )
 
-    while True:
-        try:
-            raw_input = console.input("\n[bold green]You>[/] ")
-        except (EOFError, KeyboardInterrupt):
-            console.print("\n[dim]Exiting Vayu.[/]")
-            break
+    try:
+        if args.voice:
+            voice_session = _get_or_create_voice_session(voice_session, agent, settings, console)
+            voice_session.run_hands_free()
+            return 0
 
-        text = raw_input.strip()
-        if not text:
-            continue
+        if args.ptt:
+            voice_session = _get_or_create_voice_session(voice_session, agent, settings, console)
+            voice_session.run_push_to_talk()
+            return 0
 
-        turn_think = default_think
-        prompt = text
-
-        if text.startswith("/"):
-            cmd, _, arg = text.partition(" ")
-            cmd_lower = cmd.lower()
-            arg_stripped = arg.strip()
-
-            if cmd_lower in ("/exit", "/quit"):
-                console.print("[dim]Exiting Vayu.[/]")
+        while True:
+            try:
+                raw_input = console.input("\n[bold green]You>[/] ")
+            except (EOFError, KeyboardInterrupt):
+                console.print("\n[dim]Exiting Vayu.[/]")
                 break
-            if cmd_lower == "/clear":
-                brain.clear_history()
-                console.print("[dim]Conversation history cleared.[/]")
+
+            text = raw_input.strip()
+            if not text:
                 continue
-            if cmd_lower == "/tools":
-                _render_tools_table(console, registry)
+
+            turn_think = default_think
+            prompt = text
+
+            if text.startswith("/"):
+                cmd, _, arg = text.partition(" ")
+                cmd_lower = cmd.lower()
+                arg_stripped = arg.strip()
+
+                if cmd_lower in ("/exit", "/quit"):
+                    console.print("[dim]Exiting Vayu.[/]")
+                    break
+                if cmd_lower == "/clear":
+                    brain.clear_history()
+                    console.print("[dim]Conversation history cleared.[/]")
+                    continue
+                if cmd_lower == "/tools":
+                    _render_tools_table(console, registry)
+                    continue
+                if cmd_lower == "/devices":
+                    _render_audio_devices(console)
+                    continue
+                if cmd_lower == "/voice":
+                    voice_session = _get_or_create_voice_session(
+                        voice_session, agent, settings, console
+                    )
+                    voice_session.run_hands_free()
+                    continue
+                if cmd_lower == "/ptt":
+                    voice_session = _get_or_create_voice_session(
+                        voice_session, agent, settings, console
+                    )
+                    voice_session.run_push_to_talk()
+                    continue
+                if cmd_lower == "/speak":
+                    if arg_stripped.lower() == "on":
+                        voice_session = _get_or_create_voice_session(
+                            voice_session, agent, settings, console
+                        )
+                        with console.status(
+                            f"[cyan]Loading Piper TTS ({settings.TTS_VOICE})...[/]"
+                        ):
+                            ok = voice_session.tts.preload()
+                        if ok:
+                            speak_enabled = True
+                            console.print("[cyan]Spoken TTS output: ON[/]")
+                        else:
+                            speak_enabled = False
+                            console.print(
+                                f"[yellow]TTS unavailable:[/] {voice_session.tts.fallback_reason}"
+                            )
+                    elif arg_stripped.lower() == "off":
+                        speak_enabled = False
+                        if voice_session is not None:
+                            voice_session.tts.stop()
+                        console.print("[dim]Spoken TTS output: OFF[/]")
+                    else:
+                        state_str = "ON" if speak_enabled else "OFF"
+                        console.print(f"[cyan]Usage: /speak on|off (currently: {state_str})[/]")
+                    continue
+                if cmd_lower == "/vram":
+                    live_residency = diagnostics.check_gpu_residency(
+                        settings.OLLAMA_HOST,
+                        settings.MODEL_NAME,
+                    )
+                    _render_vram_status(console, live_residency)
+                    continue
+                if cmd_lower == "/think":
+                    if arg_stripped.lower() == "on":
+                        default_think = True
+                        console.print("[magenta]Default think mode: ON[/]")
+                    elif arg_stripped.lower() == "off":
+                        default_think = False
+                        console.print("[green]Default think mode: OFF[/]")
+                    else:
+                        state_str = "ON" if default_think else "OFF"
+                        console.print(f"[cyan]Usage: /think on|off (currently: {state_str})[/]")
+                    continue
+                if cmd_lower == "/deep":
+                    if not arg_stripped:
+                        console.print("[yellow]Usage: /deep <prompt>[/]")
+                        continue
+                    prompt = arg_stripped
+                    turn_think = True
+                else:
+                    console.print(
+                        "[yellow]Unknown command.[/] Available: "
+                        "/deep <prompt>, /think on|off, /voice, /ptt, /speak on|off, /devices, /tools, /vram, /clear, /exit"
+                    )
+                    continue
+
+            try:
+                done_event = _stream_agent_turn(
+                    console,
+                    agent,
+                    prompt,
+                    think=turn_think,
+                    voice_session=voice_session,
+                    speak_enabled=speak_enabled,
+                )
+            except KeyboardInterrupt:
+                if voice_session is not None:
+                    voice_session.tts.stop()
+                console.print("\n[yellow]Generation interrupted.[/]")
                 continue
-            if cmd_lower == "/vram":
+            except Exception as exc:
+                console.print(f"\n[red]Inference error:[/] {exc}")
+                continue
+
+            if done_event is not None:
                 live_residency = diagnostics.check_gpu_residency(
                     settings.OLLAMA_HOST,
                     settings.MODEL_NAME,
                 )
-                _render_vram_status(console, live_residency)
-                continue
-            if cmd_lower == "/think":
-                if arg_stripped.lower() == "on":
-                    default_think = True
-                    console.print("[magenta]Default think mode: ON[/]")
-                elif arg_stripped.lower() == "off":
-                    default_think = False
-                    console.print("[green]Default think mode: OFF[/]")
-                else:
-                    state_str = "ON" if default_think else "OFF"
-                    console.print(f"[cyan]Usage: /think on|off (currently: {state_str})[/]")
-                continue
-            if cmd_lower == "/deep":
-                if not arg_stripped:
-                    console.print("[yellow]Usage: /deep <prompt>[/]")
-                    continue
-                prompt = arg_stripped
-                turn_think = True
-            else:
-                console.print(
-                    "[yellow]Unknown command.[/] Available: "
-                    "/deep <prompt>, /think on|off, /tools, /vram, /clear, /exit"
-                )
-                continue
-
-        try:
-            done_event = _stream_agent_turn(console, agent, prompt, think=turn_think)
-        except KeyboardInterrupt:
-            console.print("\n[yellow]Generation interrupted.[/]")
-            continue
-        except Exception as exc:
-            console.print(f"\n[red]Inference error:[/] {exc}")
-            continue
-
-        if done_event is not None:
-            live_residency = diagnostics.check_gpu_residency(
-                settings.OLLAMA_HOST,
-                settings.MODEL_NAME,
-            )
-            _print_turn_footer(console, done_event, live_residency)
+                _print_turn_footer(console, done_event, live_residency)
+    finally:
+        if voice_session is not None:
+            voice_session.tts.shutdown()
 
     return 0
 

@@ -10,7 +10,7 @@ class Settings(BaseSettings):
     """Runtime configuration loaded from environment variables and `.env`.
 
     Defaults are tuned for an Acer Nitro V15 with an NVIDIA RTX 4050 (6 GB VRAM)
-    running local Ollama with `qwen3.5:4b`.
+    running local Ollama with `qwen3.5:4b` and CPU-only voice models.
     """
 
     model_config = SettingsConfigDict(
@@ -52,6 +52,54 @@ class Settings(BaseSettings):
         ge=0.0,
         le=2.0,
         description="Sampling temperature for generation.",
+    )
+
+    # Phase 3: CPU-only voice settings
+    STT_MODEL_SIZE: str = Field(
+        default="base",
+        description='faster-whisper CPU model size ("tiny", "base", "small").',
+    )
+    STT_CPU_THREADS: int = Field(
+        default=4,
+        ge=1,
+        description="CPU threads allocated to faster-whisper int8 inference.",
+    )
+    TTS_VOICE: str = Field(
+        default="en_US-ryan-medium",
+        description="Piper TTS voice model identifier.",
+    )
+    TTS_SPEED: float = Field(
+        default=1.05,
+        gt=0.25,
+        le=3.0,
+        description="Piper TTS playback cadence (>1.0 is slightly faster).",
+    )
+    WAKE_WORD_ENABLED: bool = Field(
+        default=True,
+        description="Enable openWakeWord listening in hands-free voice mode.",
+    )
+    WAKE_WORD_MODEL_PATH: str = Field(
+        default="models/wakeword/vayu.onnx",
+        description="Optional custom wake word ONNX model path.",
+    )
+    WAKE_WORD_THRESHOLD: float = Field(
+        default=0.5,
+        gt=0.0,
+        le=1.0,
+        description="Confidence threshold for openWakeWord detection.",
+    )
+    VOICE_FOLLOWUP_SECONDS: float = Field(
+        default=10.0,
+        ge=0.0,
+        description="Follow-up listening window after Vayu finishes speaking.",
+    )
+    VOICE_MIC_BARGE_IN: bool = Field(
+        default=False,
+        description="Allow microphone barge-in during playback (recommended with headphones).",
+    )
+    MODELS_DIR: str = Field(
+        default="models",
+        description="Root directory for locally cached voice/wakeword model files.",
     )
 
 
