@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Callable
 
 from PySide6.QtCore import Qt
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
@@ -34,6 +35,40 @@ def try_activate_existing_instance(
     sock.waitForBytesWritten(timeout_ms)
     sock.disconnectFromServer()
     return True
+
+
+def create_tray_icon(
+    hud: VayuHUD,
+    controller: VayuUIController,
+    settings: Settings,
+) -> VayuTrayIcon | None:
+    """Create and show tray icon unless `HUD_HIDE_TRAY` or unavailable OS tray."""
+    if bool(settings.HUD_HIDE_TRAY) or not QSystemTrayIcon.isSystemTrayAvailable():
+        return None
+    tray = VayuTrayIcon(hud, controller)
+    tray.show()
+    return tray
+
+
+def register_hud_hotkeys(
+    hotkeys: GlobalHotkeyManager,
+    hud: VayuHUD,
+    controller: VayuUIController,
+    quit_callback: Callable[[], None],
+) -> None:
+    """Register all Phase 7 & Phase 7.5 global Windows hotkeys."""
+    cfg = controller.settings
+    hotkeys.register(cfg.HUD_HOTKEY, hud.toggle_visibility)
+    hotkeys.register(cfg.HUD_PTT_HOTKEY, lambda: (hud.show_and_focus(), controller.start_ptt_async()))
+    hotkeys.register(
+        cfg.HUD_VISION_HOTKEY,
+        lambda: (hud.show_passive(), controller.capture_screen_async(hd=False)),
+    )
+    hotkeys.register(cfg.HUD_CLICK_THROUGH_HOTKEY, hud.toggle_click_through)
+    hotkeys.register(cfg.HUD_PANIC_HOTKEY, hud.panic_hide)
+    hotkeys.register(cfg.HUD_OPACITY_UP_HOTKEY, lambda: hud.step_opacity(0.1))
+    hotkeys.register(cfg.HUD_OPACITY_DOWN_HOTKEY, lambda: hud.step_opacity(-0.1))
+    hotkeys.register(cfg.HUD_QUIT_HOTKEY, quit_callback)
 
 
 def configure_zero_vram_qt() -> None:
@@ -72,14 +107,10 @@ def run_hud_app(
 
     controller = VayuUIController(settings=cfg)
     hud = VayuHUD(controller)
-    tray: VayuTrayIcon | None = None
-    if QSystemTrayIcon.isSystemTrayAvailable():
-        tray = VayuTrayIcon(hud, controller)
-        tray.show()
+    tray = create_tray_icon(hud, controller, cfg)
 
     hotkeys = GlobalHotkeyManager(app)
-    hotkeys.register(cfg.HUD_HOTKEY, hud.toggle_visibility)
-    hotkeys.register(cfg.HUD_PTT_HOTKEY, lambda: (hud.show_and_focus(), controller.start_ptt_async()))
+    register_hud_hotkeys(hotkeys, hud, controller, app.quit)
 
     def _on_ipc_connection() -> None:
         client = ipc_server.nextPendingConnection()
@@ -120,8 +151,10 @@ def run_hud_app(
     app.aboutToQuit.connect(_cleanup)
 
     minimized = bool(cfg.HUD_START_MINIMIZED) if start_minimized is None else bool(start_minimized)
-    if minimized and tray is not None:
+    if minimized:
         hud.hide_to_tray()
+    elif cfg.HUD_NO_ACTIVATE_ON_SHOW:
+        hud.show_passive()
     else:
         hud.show_and_focus()
 

@@ -164,7 +164,8 @@ class VoiceSession:
         self.console = console or Console()
 
         self.record_fn = record_fn or record_utterance
-        self.play_chime_fn = play_chime_fn or play_chime
+        self._raw_play_chime_fn = play_chime_fn or play_chime
+        self.play_chime_fn = self._play_chime_respecting_stealth
         self.key_poll_fn = key_poll_fn or poll_windows_barge_in_key
         self.mic_barge_in_probe = mic_barge_in_probe
         self._interrupt_monitor_factory = interrupt_monitor_factory
@@ -198,6 +199,12 @@ class VoiceSession:
                     min_speech_sec=self.settings.VOICE_MIN_SPEECH_SEC,
                     record_fn=self.record_fn,
                 )
+
+    def _play_chime_respecting_stealth(self, kind: str) -> None:
+        """Play subtle earcons unless HUD silent stealth is enabled."""
+        if bool(getattr(self.settings, "HUD_SILENT_STEALTH", False)):
+            return
+        self._raw_play_chime_fn(kind)
 
     def start(self, *, load_wakeword: bool = True) -> None:
         """Warm up CPU STT, Piper TTS (including silent ONNX pass), and optional wake-word."""
@@ -264,7 +271,7 @@ class VoiceSession:
 
         def _dispatch_sentence(sentence: str) -> None:
             nonlocal first_dispatch_at, sentences_queued
-            if speech_cancelled.is_set():
+            if speech_cancelled.is_set() or bool(getattr(self.settings, "HUD_SILENT_STEALTH", False)):
                 return
             if first_dispatch_at is None:
                 first_dispatch_at = time.perf_counter()
@@ -376,18 +383,28 @@ class VoiceSession:
             if render_text and (started_thinking or started_content):
                 self.console.print()
 
-            if not speech_cancelled.is_set():
+            silent_stealth = bool(getattr(self.settings, "HUD_SILENT_STEALTH", False))
+            if not speech_cancelled.is_set() and not silent_stealth:
                 for tail in sentence_buf.flush():
                     _dispatch_sentence(tail)
 
             full_text = "".join(full_parts)
-            if not speech_cancelled.is_set() and sentences_queued == 0 and full_text.strip():
+            if (
+                not speech_cancelled.is_set()
+                and not silent_stealth
+                and sentences_queued == 0
+                and full_text.strip()
+            ):
                 fallback = split_for_speech(full_text)
                 if fallback:
                     _dispatch_sentence(fallback)
 
-            wait_interrupted = self._wait_for_playback_with_barge_in(
-                speech_cancelled=speech_cancelled
+            wait_interrupted = (
+                False
+                if silent_stealth
+                else self._wait_for_playback_with_barge_in(
+                    speech_cancelled=speech_cancelled
+                )
             )
             if keypress_interrupted and not interrupted_phrases:
                 self.console.print("[dim][Interrupted playback][/]")
@@ -537,10 +554,11 @@ class VoiceSession:
             target = tool_args.get("path") or tool_args.get("file_path") or tool_args
             prompt_text = f"Please confirm: should I run {tool_name} on {target}? Say yes or no."
 
-        self.tts.wait_until_done(timeout=5.0)
         self.console.print(f"[yellow][Voice Confirm][/] {prompt_text}")
-        self.tts.speak_async(prompt_text)
-        self._wait_for_playback_with_barge_in()
+        if not bool(getattr(self.settings, "HUD_SILENT_STEALTH", False)):
+            self.tts.wait_until_done(timeout=5.0)
+            self.tts.speak_async(prompt_text)
+            self._wait_for_playback_with_barge_in()
 
         audio = self.record_fn(
             silence_duration_sec=0.8,

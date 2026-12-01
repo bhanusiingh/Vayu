@@ -92,3 +92,68 @@ def test_global_hotkey_manager_handles_conflict_and_dispatch(monkeypatch: pytest
 
     mgr.unregister_all()
     assert unregistered == [hid]
+
+
+def test_parse_phase75_stealth_hotkeys() -> None:
+    import ctypes
+
+    from vayu.ui.hotkeys import MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, parse_hotkey
+
+    base = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT
+    assert parse_hotkey("ctrl+alt+s") == (base, ord("S"))
+    assert parse_hotkey("ctrl+alt+t") == (base, ord("T"))
+    assert parse_hotkey("ctrl+alt+shift+h") == (base | MOD_SHIFT, ord("H"))
+    assert parse_hotkey("ctrl+alt+up") == (base, 0x26)
+    assert parse_hotkey("ctrl+alt+down") == (base, 0x28)
+    assert parse_hotkey("ctrl+alt+q") == (base, ord("Q"))
+    assert hasattr(ctypes, "WinDLL")
+
+
+def test_register_and_unregister_all_phase75_hotkeys(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ctypes
+    import sys
+
+    from vayu.ui.hotkeys import GlobalHotkeyManager
+
+    if sys.platform == "win32":
+        registered: list[tuple[int, int, int]] = []
+        unregistered: list[int] = []
+
+        monkeypatch.setattr(
+            ctypes.windll.user32,
+            "RegisterHotKey",
+            lambda _hwnd, hid, mod, vk: registered.append((hid, mod, vk)) or True,
+        )
+        monkeypatch.setattr(
+            ctypes.windll.user32,
+            "UnregisterHotKey",
+            lambda _hwnd, hid: unregistered.append(hid) or True,
+        )
+
+    mgr = GlobalHotkeyManager()
+    monkeypatch.setattr(mgr, "install", lambda: None)
+
+    fired: list[str] = []
+    combos = (
+        "ctrl+alt+v",
+        "ctrl+alt+space",
+        "ctrl+alt+s",
+        "ctrl+alt+t",
+        "ctrl+alt+shift+h",
+        "ctrl+alt+up",
+        "ctrl+alt+down",
+        "ctrl+alt+q",
+    )
+    ids = [mgr.register(combo, lambda c=combo: fired.append(c)) for combo in combos]
+    assert all(hid is not None for hid in ids)
+    assert len(set(ids)) == 8
+
+    for hid in ids:
+        assert hid is not None
+        mgr._dispatch_id(hid)
+    assert fired == list(combos)
+
+    mgr.unregister_all()
+    if sys.platform == "win32":
+        assert len(registered) == 8
+        assert unregistered == [hid for hid in ids if hid is not None]

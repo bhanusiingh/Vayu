@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from PySide6.QtCore import QPoint, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QGuiApplication, QKeyEvent, QMouseEvent
+from PySide6.QtGui import QColor, QCursor, QGuiApplication, QHideEvent, QKeyEvent, QMouseEvent, QShowEvent
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -23,6 +23,12 @@ from vayu.ui.controller import VayuUIController
 from vayu.ui.hotkeys import format_hotkey_label
 from vayu.ui.icons import VayuStateOrb, render_vector_icon
 from vayu.ui.markdown_blocks import CodeBlockCard, markdown_prose_to_html, parse_response_blocks
+from vayu.ui.stealth import (
+    StealthResult,
+    apply_stealth_to_widget,
+    apply_stealth_window_styles,
+    enforce_topmost,
+)
 
 
 class _TurnDisplayWidget(QWidget):
@@ -181,7 +187,7 @@ class VayuHUD(QWidget):
         self._was_visible_before_capture = False
 
         self.setObjectName("VayuHudRoot")
-        self.setWindowTitle("Vayu")
+        self.setWindowTitle(str(self.controller.settings.HUD_STEALTH_WINDOW_TITLE))
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -189,6 +195,12 @@ class VayuHUD(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setWindowOpacity(float(self.controller.settings.HUD_OPACITY))
+
+        self._stealth_result: StealthResult = StealthResult(applied=False)
+        self._click_through: bool = False
+        self._topmost_timer = QTimer(self)
+        self._topmost_timer.setInterval(2000)
+        self._topmost_timer.timeout.connect(self._on_topmost_tick)
         self.setFixedWidth(theme.HUD_WIDTH)
         self.setStyleSheet(theme.build_hud_stylesheet())
 
@@ -321,12 +333,22 @@ class VayuHUD(QWidget):
         self._model_pill = self._make_telemetry_pill(f"Model: {self.controller.settings.MODEL_NAME}")
         self._gpu_pill = self._make_telemetry_pill("GPU: warming...", theme.STATUS_AMBER)
         self._speed_pill = self._make_telemetry_pill("Ready")
-        self._voice_pill = self._make_telemetry_pill("Voice: Off")
+        voice_label = "Voice: Silent" if self.controller.is_silent_stealth else "Voice: Off"
+        self._voice_pill = self._make_telemetry_pill(voice_label)
+        stealth_on = bool(self.controller.settings.HUD_STEALTH_CAPTURE)
+        self._stealth_pill = self._make_telemetry_pill(
+            "Stealth: Pending" if stealth_on else "Stealth: Off",
+            theme.TEXT_SECONDARY,
+        )
+        self._passthrough_pill = self._make_telemetry_pill("Pass-Through", theme.ACCENT_CYAN)
+        self._passthrough_pill.hide()
 
         f_layout.addWidget(self._model_pill)
         f_layout.addWidget(self._gpu_pill)
         f_layout.addWidget(self._speed_pill)
         f_layout.addWidget(self._voice_pill)
+        f_layout.addWidget(self._stealth_pill)
+        f_layout.addWidget(self._passthrough_pill)
         f_layout.addStretch(1)
 
         self._clear_btn = QPushButton("Clear", self._footer_widget)
@@ -397,14 +419,83 @@ class VayuHUD(QWidget):
         self.controller.status_note.connect(self._on_status_note)
         self.controller.error_occurred.connect(self._on_error)
 
+    def _set_pill_style(self, pill: QLabel, text: str, color: str) -> None:
+        pill.setText(text)
+        pill.setStyleSheet(
+            f"background-color: {theme.BG_ELEVATED}; color: {color}; "
+            f"border: 1px solid {theme.BORDER_SUBTLE}; border-radius: 6px; "
+            f"font-size: 11px; padding: 2px 7px;"
+        )
+
     def _position_top_center(self) -> None:
-        screen = QGuiApplication.primaryScreen()
+        screen = (
+            QGuiApplication.screenAt(QCursor.pos())
+            if self.controller.settings.HUD_FOLLOW_CURSOR_SCREEN
+            else None
+        )
+        if screen is None:
+            screen = QGuiApplication.primaryScreen()
         if screen is None:
             return
         geom = screen.availableGeometry()
         x = geom.x() + max(0, (geom.width() - theme.HUD_WIDTH) // 2)
         y = geom.y() + 44
         self.move(x, y)
+
+    def _sync_opaque_fallback_style(self) -> None:
+        fallback = not self.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        flag = "true" if fallback else "false"
+        for widget in (self, self._container):
+            if widget.property("opaque_fallback") != flag:
+                widget.setProperty("opaque_fallback", flag)
+                widget.style().unpolish(widget)
+                widget.style().polish(widget)
+
+    def _update_stealth_badge(self) -> None:
+        if not self.controller.settings.HUD_STEALTH_CAPTURE:
+            self._set_pill_style(self._stealth_pill, "Stealth: Off", theme.TEXT_SECONDARY)
+        elif self._stealth_result.applied:
+            self._set_pill_style(self._stealth_pill, "Stealth: ON", theme.STATUS_EMERALD)
+        else:
+            self._set_pill_style(self._stealth_pill, "Stealth: Off", theme.STATUS_AMBER)
+        self._passthrough_pill.setVisible(self._click_through)
+
+    def _apply_native_stealth(self, *, force_no_activate: bool | None = None) -> StealthResult:
+        settings = self.controller.settings
+        no_activate = (
+            bool(settings.HUD_NO_ACTIVATE_ON_SHOW)
+            if force_no_activate is None
+            else bool(force_no_activate)
+        )
+        opacity = getattr(self, "_hud_opacity", float(settings.HUD_OPACITY))
+        result = apply_stealth_to_widget(
+            self,
+            exclude_capture=bool(settings.HUD_STEALTH_CAPTURE),
+            click_through=self._click_through,
+            no_activate=no_activate,
+            opacity=opacity,
+        )
+        self._stealth_result = result
+        self.controller.set_stealth_verified(bool(result.applied))
+        self._sync_opaque_fallback_style()
+        self._update_stealth_badge()
+        return result
+
+    def _on_topmost_tick(self) -> None:
+        if not self.isVisible():
+            self._topmost_timer.stop()
+            return
+        enforce_topmost(int(self.winId()), no_activate=True)
+
+    def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._apply_native_stealth()
+        if not self._topmost_timer.isActive():
+            self._topmost_timer.start()
+
+    def hideEvent(self, event: QHideEvent) -> None:  # noqa: N802
+        self._topmost_timer.stop()
+        super().hideEvent(event)
 
     def _sync_hud_height(self, *, expanded: bool) -> None:
         if not expanded:
@@ -434,27 +525,82 @@ class VayuHUD(QWidget):
         if bar is not None:
             bar.setValue(bar.maximum())
 
-    def show_and_focus(self) -> None:
-        """Show HUD at top-center (or last dragged spot) and focus command input."""
+    def show_passive(self) -> None:
+        """Show HUD without stealing Win32 keyboard focus (`WS_EX_NOACTIVATE`)."""
         if not self._user_repositioned:
             self._position_top_center()
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.show()
         self.raise_()
+        self._apply_native_stealth(force_no_activate=True)
+        self.controller.set_hud_visible(True)
+
+    def show_and_focus(self, *, focus: bool | None = None) -> None:
+        """Show HUD at top-center (or last dragged spot), focusing unless no-activate is set."""
+        should_focus = (
+            not bool(self.controller.settings.HUD_NO_ACTIVATE_ON_SHOW)
+            if focus is None
+            else bool(focus)
+        )
+        if not should_focus:
+            self.show_passive()
+            return
+        if not self._user_repositioned:
+            self._position_top_center()
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
+        self.show()
+        self.raise_()
+        self._apply_native_stealth(force_no_activate=False)
         self.activateWindow()
         self._input.setFocus()
         self.controller.set_hud_visible(True)
 
     def hide_to_tray(self) -> None:
-        """Collapse out of the way cleanly into the Windows System Tray."""
+        """Collapse out of the way cleanly into the Windows System Tray or hidden state."""
         self.hide()
         self.controller.set_hud_visible(False)
 
     def toggle_visibility(self) -> None:
-        """Show/focus HUD if hidden or unfocused; hide to tray if already focused."""
-        if not self.isVisible() or not self.isActiveWindow():
+        """Show/focus HUD if hidden or unfocused; hide cleanly when already visible."""
+        if not self.isVisible():
             self.show_and_focus()
-        else:
+        elif self.controller.settings.HUD_NO_ACTIVATE_ON_SHOW or self.isActiveWindow():
             self.hide_to_tray()
+        else:
+            self.show_and_focus()
+
+    def toggle_click_through(self) -> bool:
+        """Toggle Win32 `WS_EX_TRANSPARENT` pass-through mouse events on the HUD."""
+        self._click_through = not self._click_through
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, self._click_through)
+        apply_stealth_window_styles(
+            int(self.winId()),
+            click_through=self._click_through,
+            no_activate=bool(self.controller.settings.HUD_NO_ACTIVATE_ON_SHOW),
+        )
+        self._update_stealth_badge()
+        self._speed_pill.setText(
+            "Pass-Through: ON" if self._click_through else "Pass-Through: Off"
+        )
+        return self._click_through
+
+    def step_opacity(self, delta: float) -> float:
+        """Adjust HUD opacity within `[0.25, 0.98]` and sync layered alpha attributes."""
+        current = float(getattr(self, "_hud_opacity", self.controller.settings.HUD_OPACITY))
+        updated = round(max(0.25, min(0.98, current + float(delta))), 2)
+        self._hud_opacity = updated
+        self.setWindowOpacity(updated)
+        if not self.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground):
+            from vayu.ui.stealth import enable_compatible_rounded_layered_style
+
+            enable_compatible_rounded_layered_style(self, opacity=updated)
+        self._speed_pill.setText(f"Opacity: {int(round(updated * 100))}%")
+        return updated
+
+    def panic_hide(self) -> None:
+        """Instant panic hide: collapse overlay immediately and abort active TTS/voice."""
+        self.hide_to_tray()
+        self.controller.abort_all_voice()
 
     def _on_input_submit(self) -> None:
         text = self._input.text().strip()
@@ -480,11 +626,7 @@ class VayuHUD(QWidget):
 
     def _on_warmup_completed(self, residency: Any, error_msg: str) -> None:
         if error_msg:
-            self._gpu_pill.setText("GPU: offline")
-            self._gpu_pill.setStyleSheet(
-                f"background-color: {theme.BG_ELEVATED}; color: {theme.STATUS_ROSE}; "
-                f"border: 1px solid {theme.BORDER_SUBTLE}; border-radius: 6px; font-size: 11px; padding: 2px 7px;"
-            )
+            self._set_pill_style(self._gpu_pill, "GPU: offline", theme.STATUS_ROSE)
             self._speed_pill.setText(error_msg[:45])
         elif residency is not None:
             self._speed_pill.setText("Ready")
@@ -501,21 +643,22 @@ class VayuHUD(QWidget):
         else:
             label = f"GPU: {residency.vram_percent:.0f}% (spill)"
             color = theme.STATUS_AMBER
-        self._gpu_pill.setText(label)
-        self._gpu_pill.setStyleSheet(
-            f"background-color: {theme.BG_ELEVATED}; color: {color}; "
-            f"border: 1px solid {theme.BORDER_SUBTLE}; border-radius: 6px; font-size: 11px; padding: 2px 7px;"
-        )
+        self._set_pill_style(self._gpu_pill, label, color)
 
     def _on_state_changed(self, state: str) -> None:
         valid = {"ready", "listening", "thinking", "tool", "speaking", "confirm", "error"}
         self._orb.set_state(state if state in valid else "ready")  # type: ignore[arg-type]
         if state == "listening":
             self._voice_pill.setText("Voice: Listening")
-        elif state == "speaking":
+        elif state == "speaking" and not self.controller.is_silent_stealth:
             self._voice_pill.setText("Voice: Speaking")
         elif not self.controller.is_hands_free_active:
-            self._voice_pill.setText("Voice: Speak ON" if self.controller.speak_replies else "Voice: Off")
+            if self.controller.is_silent_stealth:
+                self._voice_pill.setText("Voice: Silent")
+            else:
+                self._voice_pill.setText(
+                    "Voice: Speak ON" if self.controller.speak_replies else "Voice: Off"
+                )
 
     def _on_user_submitted(self, user_text: str) -> None:
         turn = _TurnDisplayWidget(user_text, parent=self._body_content)
@@ -636,7 +779,12 @@ class VayuHUD(QWidget):
         self._hands_free_btn.setIcon(render_vector_icon("waveform", color=color, size=17))
         self._hands_free_btn.style().unpolish(self._hands_free_btn)
         self._hands_free_btn.style().polish(self._hands_free_btn)
-        self._voice_pill.setText("Voice: Hands-Free" if active else "Voice: Off")
+        off_label = (
+            "Voice: Silent"
+            if self.controller.is_silent_stealth
+            else ("Voice: Speak ON" if self.controller.speak_replies else "Voice: Off")
+        )
+        self._voice_pill.setText("Voice: Hands-Free" if active else off_label)
 
     def _on_history_cleared(self) -> None:
         for turn in self._turns:

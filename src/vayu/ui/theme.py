@@ -47,11 +47,20 @@ def build_hud_stylesheet() -> str:
         font-size: 13px;
         color: {TEXT_PRIMARY};
     }}
+    QWidget#VayuHudRoot[opaque_fallback="true"] {{
+        background-color: {BG_PRIMARY};
+    }}
 
     QFrame#VayuHudContainer {{
         background-color: {BG_PRIMARY_RGBA};
         border: 1px solid {BORDER_SUBTLE};
         border-radius: {HUD_CORNER_RADIUS}px;
+    }}
+    QWidget#VayuHudRoot[opaque_fallback="true"] QFrame#VayuHudContainer,
+    QFrame#VayuHudContainer[opaque_fallback="true"] {{
+        background-color: {BG_PRIMARY};
+        border: 1px solid {BORDER_SUBTLE};
+        border-radius: 0px;
     }}
 
     QLineEdit#VayuCommandInput {{

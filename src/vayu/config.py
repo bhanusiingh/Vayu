@@ -218,7 +218,7 @@ class Settings(BaseSettings):
         description="Hard character ceiling on injected memory context block.",
     )
 
-    # Phase 7: Floating Desktop HUD, Hotkeys & System Tray Daemon
+    # Phase 7 / Phase 7.5: Floating Desktop HUD, Stealth & System Tray Daemon
     HUD_HOTKEY: str = Field(
         default="ctrl+alt+v",
         description="Global Windows hotkey to show/focus or hide the floating Vayu HUD.",
@@ -226,6 +226,30 @@ class Settings(BaseSettings):
     HUD_PTT_HOTKEY: str = Field(
         default="ctrl+alt+space",
         description="Global Windows hotkey to summon the HUD and start Push-to-Talk.",
+    )
+    HUD_VISION_HOTKEY: str = Field(
+        default="ctrl+alt+s",
+        description="Global Windows hotkey for passive screen capture + analysis without stealing focus.",
+    )
+    HUD_CLICK_THROUGH_HOTKEY: str = Field(
+        default="ctrl+alt+t",
+        description="Global Windows hotkey to toggle HUD click-through pass-through mode.",
+    )
+    HUD_PANIC_HOTKEY: str = Field(
+        default="ctrl+alt+shift+h",
+        description="Global Windows hotkey to instantly hide the HUD and abort active voice/TTS.",
+    )
+    HUD_OPACITY_UP_HOTKEY: str = Field(
+        default="ctrl+alt+up",
+        description="Global Windows hotkey to increase HUD opacity.",
+    )
+    HUD_OPACITY_DOWN_HOTKEY: str = Field(
+        default="ctrl+alt+down",
+        description="Global Windows hotkey to decrease HUD opacity.",
+    )
+    HUD_QUIT_HOTKEY: str = Field(
+        default="ctrl+alt+q",
+        description="Global Windows hotkey to cleanly exit the background daemon.",
     )
     HUD_START_MINIMIZED: bool = Field(
         default=False,
@@ -237,9 +261,33 @@ class Settings(BaseSettings):
     )
     HUD_OPACITY: float = Field(
         default=0.96,
-        ge=0.5,
+        ge=0.25,
         le=1.0,
-        description="Floating HUD window opacity (0.5–1.0).",
+        description="Floating HUD window opacity (0.25–1.0).",
+    )
+    HUD_STEALTH_CAPTURE: bool = Field(
+        default=True,
+        description="Apply Win32 WDA_EXCLUDEFROMCAPTURE to hide HUD from screen captures/recordings.",
+    )
+    HUD_STEALTH_WINDOW_TITLE: str = Field(
+        default="",
+        description="Native Win32 window title for the HUD (blank avoids exposing app name).",
+    )
+    HUD_HIDE_TRAY: bool = Field(
+        default=False,
+        description="Hide the Windows System Tray icon completely (100% hotkey-driven).",
+    )
+    HUD_NO_ACTIVATE_ON_SHOW: bool = Field(
+        default=False,
+        description="Keep WS_EX_NOACTIVATE when showing/passive-updating so underlying focus is preserved.",
+    )
+    HUD_SILENT_STEALTH: bool = Field(
+        default=False,
+        description="Suppress all wake/done/error chimes and automatic TTS replies.",
+    )
+    HUD_FOLLOW_CURSOR_SCREEN: bool = Field(
+        default=True,
+        description="Position the floating HUD near top-center of whichever monitor holds the cursor.",
     )
 
 

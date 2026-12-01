@@ -190,6 +190,9 @@ python -m vayu --hud --tray
 # Silent launcher (no black console window — pinnable to Taskbar or Start Menu)
 .\scripts\launch_vayu.bat
 
+# Build a standalone native Windows .exe (`DesktopHost.exe`, optional PyInstaller or Nuitka)
+.\.venv\Scripts\python.exe .\scripts\build_exe.py --name DesktopHost --compiler pyinstaller --onefile
+
 # Hands-free voice mode ("Vayu, ...", "Hi Vayu, ...", "Wake up bro, ...")
 python -m vayu --voice
 
@@ -258,6 +261,7 @@ All filesystem, SQLite memory, browser, and headless Qt HUD (`QT_QPA_PLATFORM=of
 * [x] **Phase 5.5:** Native `"Vayu"` wake word, anti-loop guard, Win32 tab closing, Guest/profile creation & WhatsApp automation
 * [x] **Phase 6:** Expanded wake phrases, spoken voice interrupt (`"shut up"`/`"stop"`/`"chup"`), CPU Whisper `tiny` speedup, Vision TTFT optimization (`960px` / `/screen-hd` + pure visual Q&A), & SQLite WAL+FTS5 persistent memory
 * [x] **Phase 7:** Sleek floating Windows 11 desktop HUD (`PySide6-Essentials`), zero-admin global Win32 hotkeys (`Ctrl+Alt+V` / `Ctrl+Alt+Space`), & single-instance System Tray daemon
+* [x] **Phase 7.5:** Maximum Safe Ring-3 Stealth (`WDA_EXCLUDEFROMCAPTURE`, `PySide6` `Error 8` DWM fallback, click-through `WS_EX_TRANSPARENT`, `WS_EX_NOACTIVATE`, panic hide, silent stealth) & zero-console `.exe` builder (`scripts/build_exe.py`)
 
 ```
 

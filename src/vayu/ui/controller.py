@@ -91,18 +91,24 @@ class VayuUIController(QObject):
         self._stt = stt
         self._tts = tts
         self._record_fn = record_fn or record_utterance
-        self._play_chime_fn = play_chime_fn or play_chime
+        self._raw_play_chime_fn = play_chime_fn or play_chime
+        self._play_chime_fn = self._play_chime_respecting_stealth
         self._check_health_fn = check_health_fn or diagnostics.check_ollama_health
         self._check_vram_fn = check_vram_fn or diagnostics.check_gpu_residency
 
-        self.speak_replies: bool = bool(self.settings.HUD_SPEAK_REPLIES)
+        self.silent_stealth: bool = bool(getattr(self.settings, "HUD_SILENT_STEALTH", False))
+        self.speak_replies: bool = (
+            False if self.silent_stealth else bool(self.settings.HUD_SPEAK_REPLIES)
+        )
         self.hud_visible: bool = not bool(self.settings.HUD_START_MINIMIZED)
+        self.stealth_verified: bool = False
 
         self._turn_lock = threading.Lock()
         self._confirm_lock = threading.Lock()
         self._pending_confirms: dict[str, _PendingConfirmation] = {}
         self._confirm_seq = 0
         self._speech_cancelled = threading.Event()
+        self._voice_abort_event = threading.Event()
         self._shutdown_event = threading.Event()
 
         self._hands_free_stop = threading.Event()
@@ -115,18 +121,30 @@ class VayuUIController(QObject):
         return self._hands_free_thread is not None and self._hands_free_thread.is_alive()
 
     @property
+    def is_silent_stealth(self) -> bool:
+        return bool(self.silent_stealth or getattr(self.settings, "HUD_SILENT_STEALTH", False))
+
+    @property
     def memory_store(self) -> MemoryStore | None:
         return self._memory_store
 
+    def _play_chime_respecting_stealth(self, kind: str) -> None:
+        if self.is_silent_stealth:
+            return
+        self._raw_play_chime_fn(kind)
+
     def set_hud_visible(self, visible: bool) -> None:
         self.hud_visible = bool(visible)
+
+    def set_stealth_verified(self, verified: bool) -> None:
+        self.stealth_verified = bool(verified)
 
     def acknowledge_hidden_for_capture(self) -> None:
         """Called by HUD after briefly hiding itself prior to screen capture."""
         self._capture_hide_ack.set()
 
     def set_speak_replies(self, enabled: bool) -> None:
-        self.speak_replies = bool(enabled)
+        self.speak_replies = False if self.is_silent_stealth else bool(enabled)
 
     def warmup_async(self) -> None:
         """Check Ollama health and pin `qwen3.5:4b` in VRAM without blocking Qt startup."""
@@ -213,11 +231,12 @@ class VayuUIController(QObject):
             return
 
         def _worker() -> None:
+            requested_speak = self.speak_replies if speak is None else bool(speak)
             self._run_turn_blocking(
                 cleaned,
                 think=effective_think,
                 vision_mode=effective_vision,
-                speak=self.speak_replies if speak is None else bool(speak),
+                speak=(False if self.is_silent_stealth else requested_speak),
                 voice_mode=voice_mode,
             )
 
@@ -237,21 +256,29 @@ class VayuUIController(QObject):
         """Record one spoken Push-to-Talk command off the UI thread and run the agent."""
 
         def _worker() -> None:
+            self._voice_abort_event.clear()
             with self._turn_lock:
                 self.state_changed.emit("listening")
                 self._play_chime_fn("wake")
                 try:
-                    stt, _tts = self._ensure_voice_engines(load_tts=True)
+                    stt, _tts = self._ensure_voice_engines(load_tts=not self.is_silent_stealth)
+                    if self._voice_abort_event.is_set() or self._shutdown_event.is_set():
+                        self.state_changed.emit("ready")
+                        return
                     audio = self._record_fn(
                         silence_duration_sec=self.settings.VOICE_SILENCE_SEC,
                         max_record_sec=15.0,
                         wait_for_speech_timeout_sec=8.0,
                         min_speech_sec=self.settings.VOICE_MIN_SPEECH_SEC,
                         trim_silence=True,
-                        stop_event=self._shutdown_event,
+                        stop_event=self._voice_abort_event,
                     )
                 except Exception as exc:
                     self.error_occurred.emit(f"Microphone capture failed: {exc}")
+                    self.state_changed.emit("ready")
+                    return
+
+                if self._voice_abort_event.is_set() or self._shutdown_event.is_set():
                     self.state_changed.emit("ready")
                     return
 
@@ -262,8 +289,9 @@ class VayuUIController(QObject):
 
                 res = stt.transcribe(audio)
                 transcript = res.text.strip()
-                if not transcript:
-                    self.status_note.emit("Didn't catch speech.")
+                if not transcript or self._voice_abort_event.is_set():
+                    if not transcript:
+                        self.status_note.emit("Didn't catch speech.")
                     self.state_changed.emit("ready")
                     return
 
@@ -271,7 +299,7 @@ class VayuUIController(QObject):
                 transcript,
                 think=False,
                 vision_mode=None,
-                speak=True,
+                speak=not self.is_silent_stealth,
                 voice_mode=True,
             )
 
@@ -289,7 +317,7 @@ class VayuUIController(QObject):
 
         def _loop() -> None:
             try:
-                stt, _tts = self._ensure_voice_engines(load_tts=True)
+                stt, _tts = self._ensure_voice_engines(load_tts=not self.is_silent_stealth)
                 detector = VayuKeywordWakeDetector(
                     stt,
                     wake_word_name=self.settings.WAKE_WORD_NAME,
@@ -331,7 +359,7 @@ class VayuUIController(QObject):
                             cmd_text,
                             think=False,
                             vision_mode=None,
-                            speak=True,
+                            speak=not self.is_silent_stealth,
                             voice_mode=True,
                         )
             except Exception as exc:
@@ -353,6 +381,17 @@ class VayuUIController(QObject):
         self._speech_cancelled.set()
         if self._tts is not None:
             self._tts.stop()
+        self.speech_state_changed.emit(False)
+        self.state_changed.emit("ready")
+
+    def abort_all_voice(self) -> None:
+        """Immediately halt TTS playback, wake-word listening, and pending mic capture."""
+        self._hands_free_stop.set()
+        self._voice_abort_event.set()
+        self._speech_cancelled.set()
+        if self._tts is not None:
+            self._tts.stop()
+        self.hands_free_changed.emit(False)
         self.speech_state_changed.emit(False)
         self.state_changed.emit("ready")
 
@@ -384,6 +423,7 @@ class VayuUIController(QObject):
     def shutdown(self) -> None:
         """Gracefully stop background listeners, TTS, Playwright browser, and SQLite store."""
         self._shutdown_event.set()
+        self._voice_abort_event.set()
         self._hands_free_stop.set()
         self._speech_cancelled.set()
         with self._confirm_lock:
@@ -477,7 +517,11 @@ class VayuUIController(QObject):
 
             detected_vision = vision_mode or self.agent.vision_router.detect(user_text)
             hid_hud_for_capture = False
-            if detected_vision in ("screen", "screen_hd") and self.hud_visible:
+            if (
+                detected_vision in ("screen", "screen_hd")
+                and self.hud_visible
+                and not self.stealth_verified
+            ):
                 self._capture_hide_ack.clear()
                 self.hide_for_capture_requested.emit()
                 self._capture_hide_ack.wait(timeout=0.22)
@@ -491,7 +535,7 @@ class VayuUIController(QObject):
             sentences_queued = 0
             full_parts: list[str] = []
 
-            if speak:
+            if speak and not self.is_silent_stealth:
                 try:
                     import sounddevice as sd
 

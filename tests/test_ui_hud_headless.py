@@ -250,3 +250,211 @@ def test_hud_zero_vram_config_attribute_and_toggle_visibility(
     finally:
         hud.close()
         controller.shutdown()
+
+
+class _Phase75FakeTTS:
+    available = True
+    fallback_reason = None
+    is_speaking = False
+
+    def __init__(self) -> None:
+        self.spoken: list[str] = []
+        self.stopped = 0
+
+    def preload(self) -> bool:
+        return True
+
+    def set_first_audio_callback(self, callback: Any) -> None:
+        _ = callback
+
+    def speak_async(self, text: str) -> None:
+        self.spoken.append(text)
+
+    def wait_until_done(self, timeout: float | None = None) -> bool:
+        _ = timeout
+        return True
+
+    def stop(self) -> None:
+        self.stopped += 1
+
+    def shutdown(self) -> None:
+        self.stopped += 1
+
+
+class _Phase75FakeSTT:
+    is_loaded = True
+
+    def preload(self) -> None:
+        pass
+
+    def transcribe(self, audio: Any) -> Any:
+        from vayu.voice.stt import TranscriptionResult
+
+        _ = audio
+        return TranscriptionResult(text="hello stealth", language="en", latency_ms=5.0)
+
+
+class _Phase75FakeAgent:
+    def __init__(self, *, emit_vision: bool = False) -> None:
+        from vayu.core.agent import VisionRouter
+
+        self.vision_router = VisionRouter()
+        self._emit_vision = emit_vision
+
+    def run_turn(
+        self,
+        user_text: str,
+        *,
+        vision_mode: Any = None,
+        think: bool = False,
+        confirm_callback: Any = None,
+        voice_mode: bool = False,
+    ):
+        from vayu.core.types import AgentEvent, TurnMetrics
+
+        _ = (user_text, think, confirm_callback, voice_mode)
+        if self._emit_vision or vision_mode in ("screen", "screen_hd"):
+            yield AgentEvent(
+                type="vision_capture",
+                text="Captured screen 960x540",
+                vision_source="screen",
+            )
+        yield AgentEvent(type="content", text="Silent reply OK.")
+        yield AgentEvent(
+            type="done",
+            metrics=TurnMetrics(ttft_ms=12.0, total_ms=25.0, tokens_per_sec=90.0),
+        )
+
+
+def test_hud_phase75_stealth_title_clickthrough_opacity_and_panic(qt_app: Any, tmp_path: Path) -> None:
+    from PySide6.QtCore import Qt
+
+    from vayu.config import Settings
+    from vayu.ui.app import create_tray_icon
+    from vayu.ui.controller import VayuUIController
+    from vayu.ui.hud import VayuHUD
+
+    settings = Settings(
+        MEMORY_ENABLED=False,
+        MEMORY_DB_PATH=str(tmp_path / "mem.db"),
+        HUD_STEALTH_WINDOW_TITLE="",
+        HUD_HIDE_TRAY=True,
+        HUD_OPACITY=0.96,
+        HUD_SILENT_STEALTH=True,
+        HUD_NO_ACTIVATE_ON_SHOW=True,
+    )
+    fake_tts = _Phase75FakeTTS()
+    chimes: list[str] = []
+    controller = VayuUIController(
+        settings=settings,
+        agent=_Phase75FakeAgent(),  # type: ignore[arg-type]
+        stt=_Phase75FakeSTT(),  # type: ignore[arg-type]
+        tts=fake_tts,  # type: ignore[arg-type]
+        play_chime_fn=chimes.append,
+    )
+    hud = VayuHUD(controller)
+
+    # Blank native title and tray hidden
+    assert hud.windowTitle() == ""
+    assert create_tray_icon(hud, controller, settings) is None
+    assert controller.speak_replies is False
+    assert "Silent" in hud._voice_pill.text()
+
+    # No-activate passive show
+    hud.show_and_focus()
+    qt_app.processEvents()
+    assert hud.isVisible() is True
+    assert hud.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating) is True
+
+    # Click-through toggle
+    assert hud.toggle_click_through() is True
+    assert hud.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents) is True
+    assert hud._passthrough_pill.isHidden() is False
+    assert hud.toggle_click_through() is False
+    assert hud.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents) is False
+    assert hud._passthrough_pill.isHidden() is True
+
+    # Opacity bounds [0.25, 0.98]
+    assert hud.step_opacity(-2.0) == 0.25
+    assert hud.windowOpacity() == pytest.approx(0.25, abs=0.02)
+    assert hud.step_opacity(2.0) == 0.98
+    assert hud.windowOpacity() == pytest.approx(0.98, abs=0.02)
+
+    # Panic hide: instant hide + abort active TTS/voice
+    hud.panic_hide()
+    assert hud.isVisible() is False
+    assert controller.hud_visible is False
+    assert fake_tts.stopped >= 1
+    assert controller._speech_cancelled.is_set()
+    assert controller._hands_free_stop.is_set()
+    controller._play_chime_fn("wake")
+    assert chimes == []
+
+    controller.shutdown()
+    hud.close()
+
+
+def test_hud_silent_stealth_and_stealth_verified_capture_bypass(qt_app: Any, tmp_path: Path) -> None:
+    import time
+
+    from vayu.config import Settings
+    from vayu.ui.controller import VayuUIController
+    from vayu.voice.session import VoiceSession
+
+    settings = Settings(
+        MEMORY_ENABLED=False,
+        MEMORY_DB_PATH=str(tmp_path / "mem.db"),
+        HUD_SILENT_STEALTH=True,
+    )
+    fake_tts = _Phase75FakeTTS()
+    chimes: list[str] = []
+    agent = _Phase75FakeAgent(emit_vision=True)
+
+    controller = VayuUIController(
+        settings=settings,
+        agent=agent,  # type: ignore[arg-type]
+        stt=_Phase75FakeSTT(),  # type: ignore[arg-type]
+        tts=fake_tts,  # type: ignore[arg-type]
+        play_chime_fn=chimes.append,
+        check_vram_fn=lambda *_a: None,  # type: ignore[return-value]
+    )
+    controller.set_hud_visible(True)
+
+    hide_requests: list[int] = []
+    streamed: list[str] = []
+    controller.hide_for_capture_requested.connect(
+        lambda: (hide_requests.append(1), controller.acknowledge_hidden_for_capture())
+    )
+    controller.stream_delta.connect(streamed.append)
+
+    # With stealth_verified=True, /screen skips the 150ms HUD hide/restore flicker
+    controller.set_stealth_verified(True)
+    controller._run_turn_blocking("look at my screen", vision_mode="screen", speak=True)
+    qt_app.processEvents()
+    assert hide_requests == []
+    assert "".join(streamed) == "Silent reply OK."
+    assert fake_tts.spoken == []
+
+    # Without stealth_verified, /screen hides HUD briefly to capture cleanly
+    controller.set_stealth_verified(False)
+    controller._run_turn_blocking("look at my screen", vision_mode="screen", speak=False)
+    qt_app.processEvents()
+    assert len(hide_requests) == 1
+
+    # VoiceSession respects HUD_SILENT_STEALTH=True (no chimes, no TTS, text intact)
+    session = VoiceSession(
+        agent=agent,  # type: ignore[arg-type]
+        settings=settings,
+        stt=_Phase75FakeSTT(),  # type: ignore[arg-type]
+        tts=fake_tts,  # type: ignore[arg-type]
+        play_chime_fn=chimes.append,
+    )
+    session.play_chime_fn("wake")
+    summary = session.process_text_command("test silent voice")
+    assert chimes == []
+    assert fake_tts.spoken == []
+    assert summary.response_text == "Silent reply OK."
+    assert summary.sentences_spoken == 0
+    _ = time.perf_counter()
+
+    controller.shutdown()

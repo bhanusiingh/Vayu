@@ -410,10 +410,18 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     settings = get_settings()
 
-    if args.hud or args.tray:
+    auto_gui_no_console = (
+        not args.voice
+        and not args.ptt
+        and (getattr(sys, "frozen", False) or (sys.stdin is None and sys.stdout is None))
+    )
+    if args.hud or args.tray or auto_gui_no_console:
         from vayu.ui.app import run_hud_app
 
-        return run_hud_app(settings=settings, start_minimized=bool(args.tray))
+        return run_hud_app(
+            settings=settings,
+            start_minimized=(True if args.tray else None),
+        )
 
     console = Console()
     memory_store = MemoryStore(settings.MEMORY_DB_PATH) if settings.MEMORY_ENABLED else None
