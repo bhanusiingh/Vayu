@@ -16,4 +16,5 @@ beautifulsoup4>=4.12.0
 mss>=9.0.1
 Pillow>=10.4.0
 opencv-python-headless>=4.10.0
+PySide6-Essentials>=6.7.0
 pytest>=8.0.0

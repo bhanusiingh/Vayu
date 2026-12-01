@@ -392,14 +392,30 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Start directly in Push-to-Talk voice mode.",
     )
+    mode_group.add_argument(
+        "--hud",
+        action="store_true",
+        help="Launch Vayu's floating Desktop HUD + Windows System Tray daemon.",
+    )
+    parser.add_argument(
+        "--tray",
+        action="store_true",
+        help="Start the HUD daemon minimized silently in the Windows System Tray (implies --hud).",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run the Vayu interactive CLI."""
+    """Run the Vayu interactive CLI or Desktop HUD (`--hud` / `--tray`)."""
     args = _parse_args(argv)
-    console = Console()
     settings = get_settings()
+
+    if args.hud or args.tray:
+        from vayu.ui.app import run_hud_app
+
+        return run_hud_app(settings=settings, start_minimized=bool(args.tray))
+
+    console = Console()
     memory_store = MemoryStore(settings.MEMORY_DB_PATH) if settings.MEMORY_ENABLED else None
     brain = VayuBrain(settings=settings)
     registry = build_default_registry(settings, memory_store=memory_store)

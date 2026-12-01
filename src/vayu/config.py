@@ -218,6 +218,30 @@ class Settings(BaseSettings):
         description="Hard character ceiling on injected memory context block.",
     )
 
+    # Phase 7: Floating Desktop HUD, Hotkeys & System Tray Daemon
+    HUD_HOTKEY: str = Field(
+        default="ctrl+alt+v",
+        description="Global Windows hotkey to show/focus or hide the floating Vayu HUD.",
+    )
+    HUD_PTT_HOTKEY: str = Field(
+        default="ctrl+alt+space",
+        description="Global Windows hotkey to summon the HUD and start Push-to-Talk.",
+    )
+    HUD_START_MINIMIZED: bool = Field(
+        default=False,
+        description="Start silently minimized into the Windows System Tray.",
+    )
+    HUD_SPEAK_REPLIES: bool = Field(
+        default=False,
+        description="Speak typed HUD responses aloud via Piper TTS (voice turns always speak).",
+    )
+    HUD_OPACITY: float = Field(
+        default=0.96,
+        ge=0.5,
+        le=1.0,
+        description="Floating HUD window opacity (0.5–1.0).",
+    )
+
 
 def get_settings() -> Settings:
     """Create a fresh Settings instance from the current environment."""

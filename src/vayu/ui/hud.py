@@ -1,0 +1,699 @@
+"""Always-on-top, low-RAM floating Spotlight/Raycast-style Windows 11 HUD for Vayu."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from PySide6.QtCore import QPoint, QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QGuiApplication, QKeyEvent, QMouseEvent
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
+
+from vayu.ui import theme
+from vayu.ui.controller import VayuUIController
+from vayu.ui.hotkeys import format_hotkey_label
+from vayu.ui.icons import VayuStateOrb, render_vector_icon
+from vayu.ui.markdown_blocks import CodeBlockCard, markdown_prose_to_html, parse_response_blocks
+
+
+class _TurnDisplayWidget(QWidget):
+    """Progressive single conversation turn: user bubble, status pills, thinking & response cards."""
+
+    def __init__(self, user_text: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._raw_assistant = ""
+        self._raw_thinking = ""
+        self._segment_widgets: list[tuple[str, str, QWidget]] = []  # (kind, lang, widget)
+        self._render_dirty = False
+
+        self._render_timer = QTimer(self)
+        self._render_timer.setSingleShot(True)
+        self._render_timer.setInterval(35)
+        self._render_timer.timeout.connect(self._flush_render)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 4, 0, 8)
+        root.setSpacing(6)
+
+        # User right-aligned slate bubble
+        user_row = QHBoxLayout()
+        user_row.setContentsMargins(48, 0, 0, 0)
+        user_row.addStretch(1)
+        user_bubble = QFrame(self)
+        user_bubble.setObjectName("VayuUserBubble")
+        ub_layout = QHBoxLayout(user_bubble)
+        ub_layout.setContentsMargins(10, 6, 10, 6)
+        user_lbl = QLabel(user_text, user_bubble)
+        user_lbl.setObjectName("VayuUserText")
+        user_lbl.setWordWrap(True)
+        user_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        ub_layout.addWidget(user_lbl)
+        user_row.addWidget(user_bubble)
+        root.addLayout(user_row)
+
+        # Compact inline pill row (Fast-Path / Tool / Vision)
+        self._pills_widget = QWidget(self)
+        self._pills_layout = QHBoxLayout(self._pills_widget)
+        self._pills_layout.setContentsMargins(0, 0, 0, 0)
+        self._pills_layout.setSpacing(6)
+        self._pills_layout.addStretch(1)
+        self._pills_widget.hide()
+        root.addWidget(self._pills_widget)
+
+        # Optional deep thinking note
+        self._thinking_lbl = QLabel("", self)
+        self._thinking_lbl.setObjectName("VayuThinkingLabel")
+        self._thinking_lbl.setWordWrap(True)
+        self._thinking_lbl.hide()
+        root.addWidget(self._thinking_lbl)
+
+        # Dynamic assistant response stack (prose QLabels + CodeBlockCards)
+        self._resp_widget = QWidget(self)
+        self._resp_layout = QVBoxLayout(self._resp_widget)
+        self._resp_layout.setContentsMargins(0, 0, 0, 0)
+        self._resp_layout.setSpacing(6)
+        root.addWidget(self._resp_widget)
+
+    @property
+    def assistant_text(self) -> str:
+        return self._raw_assistant
+
+    def add_pill(self, text: str, accent: str) -> None:
+        pill = QLabel(text, self._pills_widget)
+        pill.setStyleSheet(
+            f"background-color: {theme.BG_ELEVATED}; color: {accent}; "
+            f"border: 1px solid {accent}; border-radius: 6px; "
+            f"font-size: 11px; font-weight: 600; padding: 2px 7px;"
+        )
+        idx = max(0, self._pills_layout.count() - 1)
+        self._pills_layout.insertWidget(idx, pill)
+        self._pills_widget.show()
+
+    def append_thinking(self, delta: str) -> None:
+        self._raw_thinking += delta
+        preview = " ".join(self._raw_thinking.split())
+        if len(preview) > 220:
+            preview = "..." + preview[-217:]
+        self._thinking_lbl.setText(f"Thinking: {preview}")
+        self._thinking_lbl.show()
+
+    def append_content(self, delta: str) -> None:
+        self._raw_assistant += delta
+        self._render_dirty = True
+        if not self._render_timer.isActive():
+            self._render_timer.start()
+
+    def finalize(self) -> None:
+        if self._render_timer.isActive():
+            self._render_timer.stop()
+        if self._render_dirty or (self._raw_assistant and not self._segment_widgets):
+            self._flush_render()
+
+    def _flush_render(self) -> None:
+        self._render_dirty = False
+        segments = parse_response_blocks(self._raw_assistant)
+        if not segments:
+            return
+
+        # Reconcile existing segment widgets incrementally to minimize churn while streaming
+        for idx, seg in enumerate(segments):
+            if idx < len(self._segment_widgets):
+                existing_kind, existing_lang, widget = self._segment_widgets[idx]
+                if existing_kind == seg.kind:
+                    if seg.kind == "prose" and isinstance(widget, QLabel):
+                        widget.setText(markdown_prose_to_html(seg.text))
+                        continue
+                    if seg.kind == "code" and isinstance(widget, CodeBlockCard):
+                        widget.set_code(seg.text, seg.language or existing_lang)
+                        self._segment_widgets[idx] = ("code", seg.language, widget)
+                        continue
+                # Type changed (rare); rebuild tail cleanly from idx onward
+                self._clear_segments_from(idx)
+
+            if seg.kind == "prose":
+                lbl = QLabel(markdown_prose_to_html(seg.text), self._resp_widget)
+                lbl.setObjectName("VayuProseLabel")
+                lbl.setWordWrap(True)
+                lbl.setTextFormat(Qt.TextFormat.RichText)
+                lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                self._resp_layout.addWidget(lbl)
+                self._segment_widgets.append(("prose", "", lbl))
+            else:
+                card = CodeBlockCard(seg.text, language=seg.language or "Code", parent=self._resp_widget)
+                self._resp_layout.addWidget(card)
+                self._segment_widgets.append(("code", seg.language, card))
+
+        if len(self._segment_widgets) > len(segments):
+            self._clear_segments_from(len(segments))
+
+    def _clear_segments_from(self, start_idx: int) -> None:
+        while len(self._segment_widgets) > start_idx:
+            _, _, widget = self._segment_widgets.pop()
+            self._resp_layout.removeWidget(widget)
+            widget.deleteLater()
+
+
+class VayuHUD(QWidget):
+    """Frameless top-center dark HUD with progressive disclosure and inline confirmations."""
+
+    def __init__(
+        self,
+        controller: VayuUIController,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.controller = controller
+        self._deep_think_active = False
+        self._is_speaking = False
+        self._pending_confirm_id: str | None = None
+        self._turns: list[_TurnDisplayWidget] = []
+        self._drag_offset: QPoint | None = None
+        self._user_repositioned = False
+        self._was_visible_before_capture = False
+
+        self.setObjectName("VayuHudRoot")
+        self.setWindowTitle("Vayu")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setWindowOpacity(float(self.controller.settings.HUD_OPACITY))
+        self.setFixedWidth(theme.HUD_WIDTH)
+        self.setStyleSheet(theme.build_hud_stylesheet())
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        self._container = QFrame(self)
+        self._container.setObjectName("VayuHudContainer")
+        outer.addWidget(self._container)
+
+        main_layout = QVBoxLayout(self._container)
+        main_layout.setContentsMargins(14, 10, 12, 10)
+        main_layout.setSpacing(8)
+
+        # --- Compact Top Bar ---
+        top_bar = QHBoxLayout()
+        top_bar.setContentsMargins(0, 2, 0, 2)
+        top_bar.setSpacing(8)
+
+        self._orb = VayuStateOrb(self._container, size=32)
+        top_bar.addWidget(self._orb)
+
+        ptt_hint = format_hotkey_label(self.controller.settings.HUD_PTT_HOTKEY)
+        self._input = QLineEdit(self._container)
+        self._input.setObjectName("VayuCommandInput")
+        self._input.setPlaceholderText(f"Ask Vayu, run a command, or press {ptt_hint} to speak...")
+        self._input.returnPressed.connect(self._on_input_submit)
+        top_bar.addWidget(self._input, 1)
+
+        self._ptt_btn = self._make_icon_btn("mic", f"Push-to-Talk ({ptt_hint})", theme.ACCENT_CYAN)
+        self._ptt_btn.clicked.connect(self.controller.start_ptt_async)
+        top_bar.addWidget(self._ptt_btn)
+
+        self._hands_free_btn = self._make_icon_btn(
+            "waveform", "Toggle Hands-Free Wake Word", theme.TEXT_SECONDARY, checkable=True
+        )
+        self._hands_free_btn.clicked.connect(self.controller.toggle_hands_free)
+        top_bar.addWidget(self._hands_free_btn)
+
+        self._screen_btn = self._make_icon_btn(
+            "screen", "Capture Screen (Hold Shift for HD 1280px)", theme.TEXT_SECONDARY
+        )
+        self._screen_btn.clicked.connect(self._on_screen_btn_clicked)
+        top_bar.addWidget(self._screen_btn)
+
+        self._deep_btn = self._make_icon_btn(
+            "brain", "Toggle Deep Think Mode (/deep)", theme.TEXT_SECONDARY, checkable=True
+        )
+        self._deep_btn.clicked.connect(self._on_toggle_deep)
+        top_bar.addWidget(self._deep_btn)
+
+        self._stop_btn = self._make_icon_btn("stop", "Mute / Stop Speech (Esc)", theme.TEXT_MUTED)
+        self._stop_btn.clicked.connect(self.controller.stop_speaking)
+        top_bar.addWidget(self._stop_btn)
+
+        self._hide_btn = self._make_icon_btn(
+            "hide",
+            f"Minimize to Tray ({format_hotkey_label(self.controller.settings.HUD_HOTKEY)})",
+            theme.TEXT_SECONDARY,
+        )
+        self._hide_btn.clicked.connect(self.hide_to_tray)
+        top_bar.addWidget(self._hide_btn)
+
+        main_layout.addLayout(top_bar)
+
+        # --- Expandable Conversation Section ---
+        self._body_divider = QFrame(self._container)
+        self._body_divider.setObjectName("VayuDivider")
+        self._body_divider.hide()
+        main_layout.addWidget(self._body_divider)
+
+        self._scroll = QScrollArea(self._container)
+        self._scroll.setObjectName("VayuBodyScroll")
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+        self._body_content = QWidget(self._scroll)
+        self._body_content.setObjectName("VayuBodyContent")
+        self._body_layout = QVBoxLayout(self._body_content)
+        self._body_layout.setContentsMargins(2, 4, 6, 4)
+        self._body_layout.setSpacing(6)
+        self._body_layout.addStretch(1)
+        self._scroll.setWidget(self._body_content)
+        self._scroll.hide()
+        main_layout.addWidget(self._scroll, 1)
+
+        # --- Modal-Free Inline Confirmation Card ---
+        self._confirm_card = QFrame(self._container)
+        self._confirm_card.setObjectName("VayuConfirmCard")
+        c_layout = QVBoxLayout(self._confirm_card)
+        c_layout.setContentsMargins(12, 9, 12, 9)
+        c_layout.setSpacing(6)
+
+        self._confirm_title = QLabel("", self._confirm_card)
+        self._confirm_title.setStyleSheet(
+            f"color: {theme.TEXT_PRIMARY}; font-weight: 600; font-size: 12.5px;"
+        )
+        c_layout.addWidget(self._confirm_title)
+
+        self._confirm_details = QLabel("", self._confirm_card)
+        self._confirm_details.setWordWrap(True)
+        self._confirm_details.setStyleSheet(f"color: {theme.TEXT_SECONDARY}; font-size: 12px;")
+        c_layout.addWidget(self._confirm_details)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        self._confirm_cancel_btn = QPushButton("Cancel (Esc)", self._confirm_card)
+        self._confirm_cancel_btn.setObjectName("VayuCancelBtn")
+        self._confirm_cancel_btn.clicked.connect(lambda: self._resolve_active_confirm(False))
+        btn_row.addWidget(self._confirm_cancel_btn)
+
+        self._confirm_ok_btn = QPushButton("Confirm (Enter)", self._confirm_card)
+        self._confirm_ok_btn.setObjectName("VayuConfirmBtn")
+        self._confirm_ok_btn.clicked.connect(lambda: self._resolve_active_confirm(True))
+        btn_row.addWidget(self._confirm_ok_btn)
+        c_layout.addLayout(btn_row)
+
+        self._confirm_card.hide()
+        main_layout.addWidget(self._confirm_card)
+
+        # --- 1-Line Bottom Telemetry Strip ---
+        self._footer_widget = QWidget(self._container)
+        f_layout = QHBoxLayout(self._footer_widget)
+        f_layout.setContentsMargins(0, 2, 0, 0)
+        f_layout.setSpacing(6)
+
+        self._model_pill = self._make_telemetry_pill(f"Model: {self.controller.settings.MODEL_NAME}")
+        self._gpu_pill = self._make_telemetry_pill("GPU: warming...", theme.STATUS_AMBER)
+        self._speed_pill = self._make_telemetry_pill("Ready")
+        self._voice_pill = self._make_telemetry_pill("Voice: Off")
+
+        f_layout.addWidget(self._model_pill)
+        f_layout.addWidget(self._gpu_pill)
+        f_layout.addWidget(self._speed_pill)
+        f_layout.addWidget(self._voice_pill)
+        f_layout.addStretch(1)
+
+        self._clear_btn = QPushButton("Clear", self._footer_widget)
+        self._clear_btn.setObjectName("VayuClearBtn")
+        self._clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._clear_btn.clicked.connect(self.controller.clear_history)
+        f_layout.addWidget(self._clear_btn)
+
+        self._footer_widget.hide()
+        main_layout.addWidget(self._footer_widget)
+
+        self._wire_signals()
+        self._sync_hud_height(expanded=False)
+        self._position_top_center()
+
+    @property
+    def is_expanded(self) -> bool:
+        return (not self._scroll.isHidden()) or (not self._confirm_card.isHidden())
+
+    @property
+    def turns(self) -> list[_TurnDisplayWidget]:
+        return self._turns
+
+    def _make_icon_btn(
+        self,
+        icon_name: str,
+        tooltip: str,
+        color: str,
+        *,
+        checkable: bool = False,
+    ) -> QPushButton:
+        btn = QPushButton(self._container)
+        btn.setObjectName("VayuIconButton")
+        btn.setIcon(render_vector_icon(icon_name, color=color, size=17))
+        btn.setIconSize(QSize(17, 17))
+        btn.setFixedSize(30, 30)
+        btn.setToolTip(tooltip)
+        btn.setCheckable(checkable)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        return btn
+
+    def _make_telemetry_pill(self, text: str, color: str = theme.TEXT_SECONDARY) -> QLabel:
+        lbl = QLabel(text, self._footer_widget)
+        lbl.setObjectName("VayuTelemetryPill")
+        lbl.setStyleSheet(
+            f"background-color: {theme.BG_ELEVATED}; color: {color}; "
+            f"border: 1px solid {theme.BORDER_SUBTLE}; border-radius: 6px; "
+            f"font-size: 11px; padding: 2px 7px;"
+        )
+        return lbl
+
+    def _wire_signals(self) -> None:
+        self.controller.warmup_completed.connect(self._on_warmup_completed)
+        self.controller.vram_updated.connect(self._on_vram_updated)
+        self.controller.state_changed.connect(self._on_state_changed)
+        self.controller.user_submitted.connect(self._on_user_submitted)
+        self.controller.thinking_delta.connect(self._on_thinking_delta)
+        self.controller.stream_delta.connect(self._on_stream_delta)
+        self.controller.tool_event.connect(self._on_tool_event)
+        self.controller.vision_event.connect(self._on_vision_event)
+        self.controller.turn_finished.connect(self._on_turn_finished)
+        self.controller.confirmation_requested.connect(self._on_confirmation_requested)
+        self.controller.hide_for_capture_requested.connect(self._on_hide_for_capture)
+        self.controller.restore_after_capture_requested.connect(self._on_restore_after_capture)
+        self.controller.speech_state_changed.connect(self._on_speech_state_changed)
+        self.controller.hands_free_changed.connect(self._on_hands_free_changed)
+        self.controller.history_cleared.connect(self._on_history_cleared)
+        self.controller.status_note.connect(self._on_status_note)
+        self.controller.error_occurred.connect(self._on_error)
+
+    def _position_top_center(self) -> None:
+        screen = QGuiApplication.primaryScreen()
+        if screen is None:
+            return
+        geom = screen.availableGeometry()
+        x = geom.x() + max(0, (geom.width() - theme.HUD_WIDTH) // 2)
+        y = geom.y() + 44
+        self.move(x, y)
+
+    def _sync_hud_height(self, *, expanded: bool) -> None:
+        if not expanded:
+            self._body_divider.hide()
+            self._scroll.hide()
+            self._footer_widget.hide()
+            self.setFixedHeight(78)
+            return
+
+        self._body_divider.show()
+        self._scroll.show()
+        self._footer_widget.show()
+
+        self._body_content.adjustSize()
+        content_h = self._body_content.sizeHint().height()
+        confirm_h = (
+            self._confirm_card.sizeHint().height() + 10
+            if not self._confirm_card.isHidden()
+            else 0
+        )
+        chrome_h = 112
+        target_h = max(210, min(theme.HUD_MAX_HEIGHT, chrome_h + confirm_h + content_h + 16))
+        self.setFixedHeight(target_h)
+
+    def _scroll_to_bottom(self) -> None:
+        bar = self._scroll.verticalScrollBar()
+        if bar is not None:
+            bar.setValue(bar.maximum())
+
+    def show_and_focus(self) -> None:
+        """Show HUD at top-center (or last dragged spot) and focus command input."""
+        if not self._user_repositioned:
+            self._position_top_center()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self._input.setFocus()
+        self.controller.set_hud_visible(True)
+
+    def hide_to_tray(self) -> None:
+        """Collapse out of the way cleanly into the Windows System Tray."""
+        self.hide()
+        self.controller.set_hud_visible(False)
+
+    def toggle_visibility(self) -> None:
+        """Show/focus HUD if hidden or unfocused; hide to tray if already focused."""
+        if not self.isVisible() or not self.isActiveWindow():
+            self.show_and_focus()
+        else:
+            self.hide_to_tray()
+
+    def _on_input_submit(self) -> None:
+        text = self._input.text().strip()
+        if not text:
+            return
+        self._input.clear()
+        self.controller.submit_prompt_async(text, think=self._deep_think_active)
+
+    def _on_screen_btn_clicked(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        mods = QApplication.keyboardModifiers()
+        hd = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        self.controller.capture_screen_async(hd=hd)
+
+    def _on_toggle_deep(self, checked: bool) -> None:
+        self._deep_think_active = bool(checked)
+        self._deep_btn.setProperty("active", "true" if checked else "false")
+        icon_color = theme.ACCENT_CYAN if checked else theme.TEXT_SECONDARY
+        self._deep_btn.setIcon(render_vector_icon("brain", color=icon_color, size=17))
+        self._deep_btn.style().unpolish(self._deep_btn)
+        self._deep_btn.style().polish(self._deep_btn)
+
+    def _on_warmup_completed(self, residency: Any, error_msg: str) -> None:
+        if error_msg:
+            self._gpu_pill.setText("GPU: offline")
+            self._gpu_pill.setStyleSheet(
+                f"background-color: {theme.BG_ELEVATED}; color: {theme.STATUS_ROSE}; "
+                f"border: 1px solid {theme.BORDER_SUBTLE}; border-radius: 6px; font-size: 11px; padding: 2px 7px;"
+            )
+            self._speed_pill.setText(error_msg[:45])
+        elif residency is not None:
+            self._speed_pill.setText("Ready")
+
+    def _on_vram_updated(self, residency: Any) -> None:
+        if residency is None or getattr(residency, "error", None):
+            return
+        if not residency.loaded:
+            label = "GPU: idle"
+            color = theme.TEXT_SECONDARY
+        elif residency.is_fully_on_gpu:
+            label = f"GPU: {residency.vram_percent:.0f}%"
+            color = theme.STATUS_EMERALD
+        else:
+            label = f"GPU: {residency.vram_percent:.0f}% (spill)"
+            color = theme.STATUS_AMBER
+        self._gpu_pill.setText(label)
+        self._gpu_pill.setStyleSheet(
+            f"background-color: {theme.BG_ELEVATED}; color: {color}; "
+            f"border: 1px solid {theme.BORDER_SUBTLE}; border-radius: 6px; font-size: 11px; padding: 2px 7px;"
+        )
+
+    def _on_state_changed(self, state: str) -> None:
+        valid = {"ready", "listening", "thinking", "tool", "speaking", "confirm", "error"}
+        self._orb.set_state(state if state in valid else "ready")  # type: ignore[arg-type]
+        if state == "listening":
+            self._voice_pill.setText("Voice: Listening")
+        elif state == "speaking":
+            self._voice_pill.setText("Voice: Speaking")
+        elif not self.controller.is_hands_free_active:
+            self._voice_pill.setText("Voice: Speak ON" if self.controller.speak_replies else "Voice: Off")
+
+    def _on_user_submitted(self, user_text: str) -> None:
+        turn = _TurnDisplayWidget(user_text, parent=self._body_content)
+        idx = max(0, self._body_layout.count() - 1)
+        self._body_layout.insertWidget(idx, turn)
+        self._turns.append(turn)
+        self._sync_hud_height(expanded=True)
+        QTimer.singleShot(10, self._scroll_to_bottom)
+
+    def _current_turn(self) -> _TurnDisplayWidget | None:
+        return self._turns[-1] if self._turns else None
+
+    def _on_thinking_delta(self, delta: str) -> None:
+        turn = self._current_turn()
+        if turn is not None:
+            turn.append_thinking(delta)
+            self._sync_hud_height(expanded=True)
+
+    def _on_stream_delta(self, delta: str) -> None:
+        turn = self._current_turn()
+        if turn is not None:
+            turn.append_content(delta)
+            if not self.is_expanded:
+                self._sync_hud_height(expanded=True)
+            QTimer.singleShot(45, lambda: (self._sync_hud_height(expanded=True), self._scroll_to_bottom()))
+
+    def _on_tool_event(self, tool_name: str, summary: str, is_fast_path: bool, success: bool) -> None:
+        turn = self._current_turn()
+        if turn is not None:
+            if is_fast_path:
+                turn.add_pill(f"Fast-Path · {summary}", theme.STATUS_EMERALD)
+            elif success:
+                turn.add_pill(f"Tool · {tool_name}", theme.STATUS_AMBER)
+            else:
+                turn.add_pill(f"Blocked · {tool_name}", theme.STATUS_ROSE)
+            self._sync_hud_height(expanded=True)
+
+    def _on_vision_event(self, source: str, summary: str) -> None:
+        turn = self._current_turn()
+        if turn is not None:
+            compact = summary.replace("Captured ", "")
+            turn.add_pill(f"Vision · {compact}", theme.ACCENT_CYAN)
+            self._sync_hud_height(expanded=True)
+
+    def _on_turn_finished(self, metrics: dict[str, Any]) -> None:
+        turn = self._current_turn()
+        if turn is not None:
+            turn.finalize()
+        self._sync_hud_height(expanded=True)
+        QTimer.singleShot(15, self._scroll_to_bottom)
+
+        if metrics.get("used_fast_path"):
+            ms = float(metrics.get("latency_ms", 0.0))
+            self._speed_pill.setText(f"Fast-Path: {ms:.1f}ms")
+        else:
+            ttft = float(metrics.get("ttft_ms", 0.0))
+            tok_s = float(metrics.get("tokens_per_sec", 0.0))
+            self._speed_pill.setText(f"TTFT: {ttft:.0f}ms · {tok_s:.0f} tok/s")
+
+    def _on_confirmation_requested(
+        self,
+        req_id: str,
+        title: str,
+        details: str,
+        is_destructive: bool,
+    ) -> None:
+        self._pending_confirm_id = req_id
+        self._confirm_title.setText(title)
+        self._confirm_details.setText(details)
+        flag = "true" if is_destructive else "false"
+        self._confirm_card.setProperty("destructive", flag)
+        self._confirm_ok_btn.setProperty("destructive", flag)
+        for w in (self._confirm_card, self._confirm_ok_btn):
+            w.style().unpolish(w)
+            w.style().polish(w)
+        self._confirm_card.show()
+        self._sync_hud_height(expanded=True)
+        self.show_and_focus()
+        self._confirm_ok_btn.setFocus()
+
+    def _resolve_active_confirm(self, allowed: bool) -> None:
+        req_id = self._pending_confirm_id
+        if req_id is None:
+            return
+        self._pending_confirm_id = None
+        self._confirm_card.hide()
+        self._sync_hud_height(expanded=bool(self._turns))
+        self.controller.resolve_confirmation(req_id, allowed)
+        self._input.setFocus()
+
+    def _on_hide_for_capture(self) -> None:
+        self._was_visible_before_capture = self.isVisible()
+        if self._was_visible_before_capture:
+            self.hide()
+            from PySide6.QtWidgets import QApplication
+
+            QApplication.processEvents()
+        self.controller.acknowledge_hidden_for_capture()
+
+    def _on_restore_after_capture(self) -> None:
+        if self._was_visible_before_capture:
+            self.show()
+            self.raise_()
+        self._was_visible_before_capture = False
+
+    def _on_speech_state_changed(self, speaking: bool) -> None:
+        self._is_speaking = bool(speaking)
+        self._stop_btn.setProperty("speaking", "true" if speaking else "false")
+        color = theme.STATUS_ROSE if speaking else theme.TEXT_MUTED
+        self._stop_btn.setIcon(render_vector_icon("stop", color=color, size=17))
+        self._stop_btn.style().unpolish(self._stop_btn)
+        self._stop_btn.style().polish(self._stop_btn)
+
+    def _on_hands_free_changed(self, active: bool) -> None:
+        self._hands_free_btn.setChecked(bool(active))
+        self._hands_free_btn.setProperty("active", "true" if active else "false")
+        color = theme.ACCENT_CYAN if active else theme.TEXT_SECONDARY
+        self._hands_free_btn.setIcon(render_vector_icon("waveform", color=color, size=17))
+        self._hands_free_btn.style().unpolish(self._hands_free_btn)
+        self._hands_free_btn.style().polish(self._hands_free_btn)
+        self._voice_pill.setText("Voice: Hands-Free" if active else "Voice: Off")
+
+    def _on_history_cleared(self) -> None:
+        for turn in self._turns:
+            self._body_layout.removeWidget(turn)
+            turn.deleteLater()
+        self._turns.clear()
+        self._speed_pill.setText("Cleared")
+        self._sync_hud_height(expanded=False)
+
+    def _on_status_note(self, text: str) -> None:
+        self._speed_pill.setText(text[:48])
+
+    def _on_error(self, message: str) -> None:
+        turn = self._current_turn()
+        if turn is not None:
+            turn.append_content(f"\nError: {message}")
+            turn.finalize()
+        self._speed_pill.setText(f"Error: {message[:36]}")
+        self._sync_hud_height(expanded=True)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        key = event.key()
+        if self._pending_confirm_id is not None:
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self._resolve_active_confirm(True)
+                event.accept()
+                return
+            if key == Qt.Key.Key_Escape:
+                self._resolve_active_confirm(False)
+                event.accept()
+                return
+
+        if key == Qt.Key.Key_Escape:
+            if self._is_speaking:
+                self.controller.stop_speaking()
+            else:
+                self.hide_to_tray()
+            event.accept()
+            return
+
+        super().keyPressEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._drag_offset is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            self._user_repositioned = True
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)

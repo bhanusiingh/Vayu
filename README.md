@@ -120,9 +120,22 @@ Vayu/
 │   ├── vision/
 │   │   ├── capture.py           # mss screen, Win32 window & lazy OpenCV webcam
 │   │   └── router.py            # Natural English/Hinglish visual intent detector
-│   ├── memory/                  # (Phase 6) SQLite FTS5 persistent memory
-│   └── ui/                      # (Phase 7) Floating desktop HUD & system tray
-└── tests/                       # Comprehensive unit & safety test suite
+│   ├── memory/                  # (Phase 6) SQLite FTS5 persistent memory & RollingContextGuard
+│   │   ├── store.py             # Thread-safe WAL + FTS5 facts & chat archive
+│   │   └── context.py           # <5 ms recall injector & rolling turn summary
+│   └── ui/                      # (Phase 7) Floating desktop HUD, hotkeys & tray daemon
+│       ├── theme.py             # Obsidian dark palette & QSS tokens
+│       ├── icons.py             # QPainter vector icons & animated VayuStateOrb
+│       ├── markdown_blocks.py   # Streaming code/prose splitter & syntax-highlighted cards
+│       ├── hotkeys.py           # Zero-admin Win32 RegisterHotKey filter
+│       ├── controller.py        # Non-blocking worker thread bridge (AI/Voice/Vision)
+│       ├── hud.py               # Frameless top-center HUD & modal-free confirmations
+│       ├── tray.py              # Windows System Tray daemon & menu
+│       └── app.py               # Software-GL zero-VRAM QApplication & single-instance IPC
+├── scripts/
+│   ├── launch_vayu.bat          # Console-free HUD launcher (`pythonw -m vayu --hud`)
+│   └── launch_vayu.vbs          # Silent tray daemon autostart (`pythonw -m vayu --hud --tray`)
+└── tests/                       # Comprehensive unit, UI, & safety test suite
 
 ```
 
@@ -165,16 +178,28 @@ copy .env.example .env
 ### 3. Run Vayu
 
 ```powershell
-# Fast text CLI (zero voice overhead on startup)
+# Fast text CLI (zero voice/GUI overhead on startup)
 python -m vayu
 
-# Hands-free voice mode ("Vayu, ...")
+# Floating Spotlight Desktop HUD + Windows System Tray daemon (Ctrl+Alt+V / Ctrl+Alt+Space)
+python -m vayu --hud
+
+# Start silently in Windows System Tray
+python -m vayu --hud --tray
+
+# Silent launcher (no black console window — pinnable to Taskbar or Start Menu)
+.\scripts\launch_vayu.bat
+
+# Hands-free voice mode ("Vayu, ...", "Hi Vayu, ...", "Wake up bro, ...")
 python -m vayu --voice
 
-# Push-to-Talk voice mode (Enter to speak, Esc/Space to barge-in)
+# Push-to-Talk voice mode
 python -m vayu --ptt
-
 ```
+
+#### Pinning or Auto-Starting on Windows 11 Startup
+- **Pin / Desktop Shortcut:** Create a shortcut to `scripts\launch_vayu.bat` (uses `.venv\Scripts\pythonw.exe` so zero console window stays open).
+- **Auto-Start Silently in Tray:** Press `Win + R`, run `shell:startup`, and drop a shortcut to `scripts\launch_vayu.vbs` inside the Startup folder. Vayu will start silently in the System Tray on sign-in, ready via `Ctrl+Alt+V` (HUD) or `Ctrl+Alt+Space` (Push-to-Talk).
 
 ---
 
@@ -185,12 +210,15 @@ python -m vayu --ptt
 | Command | Action |
 | --- | --- |
 | `/voice` / `/ptt` | Switch into hands-free wake-word or Push-to-Talk voice mode |
-| `/speak on|off` | Toggle Piper TTS voice replies while typing in CLI |
+| `/speak on\|off` | Toggle Piper TTS voice replies while typing in CLI |
 | `/deep <prompt>` | Run a single turn with `think=True` reasoning trace |
-| `/think on|off` | Toggle default thinking mode |
-| `/screen [question]` | Capture full screen and analyze with `qwen3.5:4b` |
+| `/think on\|off` | Toggle default thinking mode |
+| `/screen [question]` | Capture full screen (`960px` fast preset) and analyze with `qwen3.5:4b` |
+| `/screen-hd [question]` | Capture high-detail screen (`1280px`) for fine editor text |
 | `/window [question]` | Capture foreground window and analyze |
-| `/cam [question]` | Capture a single webcam frame (immediately releases camera) |
+| `/cam [question]` | Capture a single webcam frame (`640px`, immediately releases camera) |
+| `/memory` / `/remember <fact>` / `/forget <q>` | Inspect, pin, or forget persistent SQLite FTS5 facts |
+| `/history <query>` | Full-text FTS5 search over past conversation sessions |
 | `/tools` | View all registered tools and confirmation requirements |
 | `/vram` | Live Ollama `/api/ps` GPU VRAM residency diagnostics |
 | `/browser-close` | Shut down lazy Playwright Chromium session to free RAM |
@@ -199,12 +227,13 @@ python -m vayu --ptt
 
 ### Example Prompts
 
-* **Instant Fast-Path:** `"open downloads"`, `"open youtube in brave"`, `"open chrome and select Bhanu profile"`, `"open chrome in guest mode"`, `"system stats"`
+* **Instant Fast-Path:** `"open downloads"`, `"open youtube in brave"`, `"open chrome and select Bhanu profile"`, `"open chrome in guest mode"`, `"remember that my favorite IDE is VS Code"`, `"system stats"`
 * **Multi-Step Agent:** `"create desktop/bs.cpp with binary search code and open youtube"`
 * **Voice & Messaging:** `"Vayu, message Ashwani on WhatsApp saying how are you"` *(asks for confirmation before sending)*
+* **Spoken Interrupt:** While Vayu is talking, say `"shut up"`, `"stop"`, `"mute"`, or `"chup"` (or press `Esc`) to halt speech immediately
 * **Browser & Tabs:** `"play lofi beats on youtube"`, `"pause video"`, `"close the WhatsApp tab in Brave"`
 * **Vision:** `"look at my screen and explain this C++ compiler error"`, `"what am I holding in front of the camera?"`
-* **Coding:** `"give me binary search code"` *(prints C++ on screen, speaks only a concise summary)*
+* **Coding:** `"give me binary search code"` *(renders syntax-highlighted C++ card with 1-click Copy, speaks only a concise summary)*
 
 ---
 
@@ -215,7 +244,7 @@ python -m vayu --ptt
 
 ```
 
-All filesystem and browser tests are isolated inside temporary directories (`tmp_path`) and mocked streams so running tests never modifies real desktop files.
+All filesystem, SQLite memory, browser, and headless Qt HUD (`QT_QPA_PLATFORM=offscreen`) tests are isolated inside temporary directories (`tmp_path`) and mocked streams so running tests never modifies real desktop files or `data/vayu_memory.db`.
 
 ---
 
@@ -227,8 +256,8 @@ All filesystem and browser tests are isolated inside temporary directories (`tmp
 * [x] **Phase 4:** Native Chrome/Brave/Edge profile launcher, 46 ms TTS warmup, lazy Playwright & HTTP web reader
 * [x] **Phase 5:** Hardened Windows OS deletion shield & Eyes of Vayu multimodal vision (screen, window, webcam)
 * [x] **Phase 5.5:** Native `"Vayu"` wake word, anti-loop guard, Win32 tab closing, Guest/profile creation & WhatsApp automation
-* [ ] **Phase 6:** Vision TTFT optimization (`960px` / `/screen-hd` + pure visual Q&A fast path) & persistent SQLite FTS5 long-term memory
-* [ ] **Phase 7:** Sleek floating Windows desktop HUD, global hotkey & system tray daemon
+* [x] **Phase 6:** Expanded wake phrases, spoken voice interrupt (`"shut up"`/`"stop"`/`"chup"`), CPU Whisper `tiny` speedup, Vision TTFT optimization (`960px` / `/screen-hd` + pure visual Q&A), & SQLite WAL+FTS5 persistent memory
+* [x] **Phase 7:** Sleek floating Windows 11 desktop HUD (`PySide6-Essentials`), zero-admin global Win32 hotkeys (`Ctrl+Alt+V` / `Ctrl+Alt+Space`), & single-instance System Tray daemon
 
 ```
 
