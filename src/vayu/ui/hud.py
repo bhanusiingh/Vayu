@@ -4,8 +4,18 @@ from __future__ import annotations
 
 from typing import Any
 
-from PySide6.QtCore import QPoint, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QCursor, QGuiApplication, QHideEvent, QKeyEvent, QMouseEvent, QShowEvent
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer
+from PySide6.QtGui import (
+    QColor,
+    QCursor,
+    QGuiApplication,
+    QHideEvent,
+    QKeyEvent,
+    QKeySequence,
+    QMouseEvent,
+    QShortcut,
+    QShowEvent,
+)
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -189,6 +199,9 @@ class VayuHUD(QWidget):
         self._drag_offset: QPoint | None = None
         self._user_repositioned = False
         self._was_visible_before_capture = False
+        self._is_fullscreen = False
+        self._compact_geometry: QRect | None = None
+        self._click_banner_active = False
 
         self.setObjectName("VayuHudRoot")
         self.setWindowTitle(str(self.controller.settings.HUD_STEALTH_WINDOW_TITLE))
@@ -219,6 +232,7 @@ class VayuHUD(QWidget):
         main_layout = QVBoxLayout(self._container)
         main_layout.setContentsMargins(14, 10, 12, 10)
         main_layout.setSpacing(8)
+        self._main_layout = main_layout
 
         # --- Compact Top Bar ---
         top_bar = QHBoxLayout()
@@ -261,6 +275,14 @@ class VayuHUD(QWidget):
         self._stop_btn.clicked.connect(self.controller.stop_speaking)
         top_bar.addWidget(self._stop_btn)
 
+        self._fullscreen_btn = self._make_icon_btn(
+            "maximize",
+            "Full-Screen Workspace (F11)",
+            theme.TEXT_SECONDARY,
+        )
+        self._fullscreen_btn.clicked.connect(self.toggle_fullscreen)
+        top_bar.addWidget(self._fullscreen_btn)
+
         self._hide_btn = self._make_icon_btn(
             "hide",
             f"Minimize to Tray ({format_hotkey_label(self.controller.settings.HUD_HOTKEY)})",
@@ -270,6 +292,16 @@ class VayuHUD(QWidget):
         top_bar.addWidget(self._hide_btn)
 
         main_layout.addLayout(top_bar)
+
+        self._click_banner = QLabel("", self._container)
+        self._click_banner.setObjectName("VayuClickBanner")
+        self._click_banner.setWordWrap(True)
+        self._click_banner.hide()
+        main_layout.addWidget(self._click_banner)
+
+        self._fullscreen_shortcut = QShortcut(QKeySequence(Qt.Key.Key_F11), self)
+        self._fullscreen_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._fullscreen_shortcut.activated.connect(self.toggle_fullscreen)
 
         # --- Expandable Conversation Section ---
         self._body_divider = QFrame(self._container)
@@ -373,6 +405,10 @@ class VayuHUD(QWidget):
         return (not self._scroll.isHidden()) or (not self._confirm_card.isHidden())
 
     @property
+    def is_fullscreen(self) -> bool:
+        return self._is_fullscreen
+
+    @property
     def turns(self) -> list[_TurnDisplayWidget]:
         return self._turns
 
@@ -421,6 +457,7 @@ class VayuHUD(QWidget):
         self.controller.hands_free_changed.connect(self._on_hands_free_changed)
         self.controller.history_cleared.connect(self._on_history_cleared)
         self.controller.status_note.connect(self._on_status_note)
+        self.controller.click_to_write_status.connect(self._on_click_to_write_status)
         self.controller.error_occurred.connect(self._on_error)
 
     def _set_pill_style(self, pill: QLabel, text: str, color: str) -> None:
@@ -431,14 +468,16 @@ class VayuHUD(QWidget):
             f"font-size: 11px; padding: 2px 7px;"
         )
 
-    def _position_top_center(self) -> None:
+    def _resolve_active_screen(self):
         screen = (
             QGuiApplication.screenAt(QCursor.pos())
             if self.controller.settings.HUD_FOLLOW_CURSOR_SCREEN
             else None
         )
-        if screen is None:
-            screen = QGuiApplication.primaryScreen()
+        return screen or QGuiApplication.primaryScreen()
+
+    def _position_top_center(self) -> None:
+        screen = self._resolve_active_screen()
         if screen is None:
             return
         geom = screen.availableGeometry()
@@ -545,11 +584,18 @@ class VayuHUD(QWidget):
         super().hideEvent(event)
 
     def _sync_hud_height(self, *, expanded: bool) -> None:
+        if self._is_fullscreen:
+            self._body_divider.show()
+            self._scroll.show()
+            self._footer_widget.show()
+            return
+
+        click_h = (self._click_banner.sizeHint().height() + 8) if self._click_banner_active else 0
         if not expanded:
             self._body_divider.hide()
             self._scroll.hide()
             self._footer_widget.hide()
-            self.setFixedHeight(78)
+            self.setFixedHeight(78 + click_h)
             return
 
         self._body_divider.show()
@@ -564,8 +610,58 @@ class VayuHUD(QWidget):
             else 0
         )
         chrome_h = 112
-        target_h = max(210, min(theme.HUD_MAX_HEIGHT, chrome_h + confirm_h + content_h + 16))
+        target_h = max(
+            210 + click_h,
+            min(theme.HUD_MAX_HEIGHT, chrome_h + confirm_h + content_h + click_h + 16),
+        )
         self.setFixedHeight(target_h)
+
+    def toggle_fullscreen(self) -> bool:
+        """Toggle opt-in Full-Screen Workspace mode centered <=960px with stealth kept ON."""
+        if not self._is_fullscreen:
+            self._compact_geometry = self.geometry()
+            self._is_fullscreen = True
+            screen = self._resolve_active_screen()
+            geom = screen.availableGeometry() if screen is not None else QRect(0, 0, 1280, 720)
+            side_pad = max(14, (geom.width() - theme.HUD_FULLSCREEN_MAX_CONTENT_WIDTH) // 2)
+            self._main_layout.setContentsMargins(side_pad, 24, side_pad, 20)
+            self.setMinimumSize(0, 0)
+            self.setMaximumSize(16777215, 16777215)
+            self.setFixedSize(max(theme.HUD_WIDTH, geom.width()), max(420, geom.height()))
+            self.move(geom.x(), geom.y())
+            self._container.setProperty("fullscreen", "true")
+            self._container.style().unpolish(self._container)
+            self._container.style().polish(self._container)
+            self._body_divider.show()
+            self._scroll.show()
+            self._footer_widget.show()
+            self._fullscreen_btn.setIcon(
+                render_vector_icon("restore", color=theme.TEXT_SECONDARY, size=17)
+            )
+            self._fullscreen_btn.setToolTip("Exit Full Screen (F11)")
+            self._apply_native_stealth()
+            return True
+
+        self._is_fullscreen = False
+        self._container.setProperty("fullscreen", "false")
+        self._container.style().unpolish(self._container)
+        self._container.style().polish(self._container)
+        self._main_layout.setContentsMargins(14, 10, 12, 10)
+        self.setMinimumSize(0, 0)
+        self.setMaximumSize(16777215, 16777215)
+        self.setFixedWidth(theme.HUD_WIDTH)
+        self._sync_hud_height(expanded=bool(self._turns))
+        saved = self._compact_geometry
+        if saved is not None and saved.width() > 0:
+            self.move(saved.x(), saved.y())
+        else:
+            self._position_top_center()
+        self._fullscreen_btn.setIcon(
+            render_vector_icon("maximize", color=theme.TEXT_SECONDARY, size=17)
+        )
+        self._fullscreen_btn.setToolTip("Full-Screen Workspace (F11)")
+        self._apply_native_stealth()
+        return False
 
     def _scroll_to_bottom(self) -> None:
         bar = self._scroll.verticalScrollBar()
@@ -575,7 +671,7 @@ class VayuHUD(QWidget):
     def show_passive(self) -> None:
         """Show HUD without stealing Win32 keyboard focus (`WS_EX_NOACTIVATE`)."""
         self.capture_external_foreground()
-        if not self._user_repositioned:
+        if not self._user_repositioned and not self._is_fullscreen:
             self._position_top_center()
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.show()
@@ -594,7 +690,7 @@ class VayuHUD(QWidget):
         if not should_focus:
             self.show_passive()
             return
-        if not self._user_repositioned:
+        if not self._user_repositioned and not self._is_fullscreen:
             self._position_top_center()
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
         self.show()
@@ -675,7 +771,12 @@ class VayuHUD(QWidget):
 
     def _on_warmup_completed(self, residency: Any, error_msg: str) -> None:
         if error_msg:
-            self._set_pill_style(self._gpu_pill, "GPU: offline", theme.STATUS_ROSE)
+            badge = (
+                "Ollama Offline"
+                if error_msg.lower().startswith(("ollama offline", "ollama unreachable"))
+                else "GPU: offline"
+            )
+            self._set_pill_style(self._gpu_pill, badge, theme.STATUS_ROSE)
             self._speed_pill.setText(error_msg[:45])
         elif residency is not None:
             conflict = getattr(self, "_hotkey_conflict_summary", "")
@@ -858,6 +959,22 @@ class VayuHUD(QWidget):
     def _on_status_note(self, text: str) -> None:
         self._speed_pill.setText(text[:48])
 
+    def _on_click_to_write_status(self, message: str, active: bool) -> None:
+        self._click_banner_active = bool(active)
+        if active:
+            self._click_banner.setText(message or "Click anywhere to write... (Esc to cancel)")
+            self._click_banner.show()
+            self._set_pill_style(
+                self._speed_pill,
+                (message or "Click anywhere to write...")[:48],
+                theme.STATUS_AMBER,
+            )
+        else:
+            self._click_banner.hide()
+            self._click_banner.setText("")
+            self._set_pill_style(self._speed_pill, "Ready", theme.TEXT_SECONDARY)
+        self._sync_hud_height(expanded=bool(self._turns))
+
     def _on_error(self, message: str) -> None:
         turn = self._current_turn()
         if turn is not None:
@@ -868,6 +985,11 @@ class VayuHUD(QWidget):
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         key = event.key()
+        if key == Qt.Key.Key_F11:
+            self.toggle_fullscreen()
+            event.accept()
+            return
+
         if self._pending_confirm_id is not None:
             if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
                 self._resolve_active_confirm(True)
@@ -881,6 +1003,8 @@ class VayuHUD(QWidget):
         if key == Qt.Key.Key_Escape:
             if self._is_speaking:
                 self.controller.stop_speaking()
+            elif self._is_fullscreen:
+                self.toggle_fullscreen()
             else:
                 self.hide_to_tray()
             event.accept()
@@ -889,14 +1013,18 @@ class VayuHUD(QWidget):
         super().keyPressEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton:
+        if not self._is_fullscreen and event.button() == Qt.MouseButton.LeftButton:
             self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             event.accept()
             return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        if self._drag_offset is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+        if (
+            not self._is_fullscreen
+            and self._drag_offset is not None
+            and (event.buttons() & Qt.MouseButton.LeftButton)
+        ):
             self.move(event.globalPosition().toPoint() - self._drag_offset)
             self._user_repositioned = True
             event.accept()

@@ -20,6 +20,7 @@ from vayu.core.fast_path import FastPathRouter
 from vayu.core.text_utils import SentenceBuffer, split_for_speech
 from vayu.memory.store import MemoryStore
 from vayu.tools import ToolRegistry, build_default_registry
+from vayu.tools.active_input import set_click_to_write_notifier
 from vayu.voice.audio import DEFAULT_MIN_SPEECH_SEC, DEFAULT_SILENCE_SEC, play_chime, record_utterance
 from vayu.voice.interrupt import SpokenInterruptMonitor
 from vayu.voice.stt import FasterWhisperSTT
@@ -52,6 +53,7 @@ class VayuUIController(QObject):
     hands_free_changed = Signal(bool)
     history_cleared = Signal()
     status_note = Signal(str)
+    click_to_write_status = Signal(str, bool)
     error_occurred = Signal(str)
 
     def __init__(
@@ -68,6 +70,7 @@ class VayuUIController(QObject):
         play_chime_fn: Callable[..., None] | None = None,
         check_health_fn: Callable[[str, str], Any] | None = None,
         check_vram_fn: Callable[[str, str], GpuResidencyStatus] | None = None,
+        ensure_ollama_fn: Callable[[str], bool] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -95,6 +98,11 @@ class VayuUIController(QObject):
         self._play_chime_fn = self._play_chime_respecting_stealth
         self._check_health_fn = check_health_fn or diagnostics.check_ollama_health
         self._check_vram_fn = check_vram_fn or diagnostics.check_gpu_residency
+        self._ensure_ollama_fn = ensure_ollama_fn or (
+            diagnostics.ensure_ollama_running
+            if check_health_fn is None
+            else (lambda _h: False)
+        )
 
         self.silent_stealth: bool = bool(getattr(self.settings, "HUD_SILENT_STEALTH", False))
         self.speak_replies: bool = (
@@ -115,6 +123,7 @@ class VayuUIController(QObject):
         self._hands_free_thread: threading.Thread | None = None
         self._capture_hide_ack = threading.Event()
         self._voice_lock = threading.Lock()
+        set_click_to_write_notifier(self._on_click_to_write_status)
 
     @property
     def is_hands_free_active(self) -> bool:
@@ -146,8 +155,20 @@ class VayuUIController(QObject):
     def set_speak_replies(self, enabled: bool) -> None:
         self.speak_replies = False if self.is_silent_stealth else bool(enabled)
 
+    def _on_click_to_write_status(self, message: str, active: bool) -> None:
+        self.click_to_write_status.emit(message, bool(active))
+        if active:
+            self.state_changed.emit("tool")
+            if self.speak_replies and not self.is_silent_stealth:
+                try:
+                    _stt, tts = self._ensure_voice_engines(load_tts=True)
+                    if tts.available:
+                        tts.speak_async("Click where you want me to write.")
+                except Exception:
+                    pass
+
     def warmup_async(self) -> None:
-        """Check Ollama health and pin `qwen3.5:4b` in VRAM without blocking Qt startup."""
+        """Ensure Ollama is running and pin `qwen3.5:4b` in VRAM without blocking Qt startup."""
 
         def _worker() -> None:
             try:
@@ -156,8 +177,15 @@ class VayuUIController(QObject):
                     self.settings.MODEL_NAME,
                 )
                 if not health.reachable:
+                    self.status_note.emit("Starting Ollama service...")
+                    if self._ensure_ollama_fn(self.settings.OLLAMA_HOST):
+                        health = self._check_health_fn(
+                            self.settings.OLLAMA_HOST,
+                            self.settings.MODEL_NAME,
+                        )
+                if not health.reachable:
                     self.state_changed.emit("error")
-                    self.warmup_completed.emit(None, f"Ollama unreachable: {health.error}")
+                    self.warmup_completed.emit(None, f"Ollama Offline ({health.error})")
                     return
                 if not health.model_present:
                     self.state_changed.emit("error")
@@ -422,6 +450,7 @@ class VayuUIController(QObject):
 
     def shutdown(self) -> None:
         """Gracefully stop background listeners, TTS, Playwright browser, and SQLite store."""
+        set_click_to_write_notifier(None)
         self._shutdown_event.set()
         self._voice_abort_event.set()
         self._hands_free_stop.set()

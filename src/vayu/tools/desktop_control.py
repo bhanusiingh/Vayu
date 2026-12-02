@@ -50,11 +50,14 @@ _KEYEVENTF_EXTENDEDKEY = 0x0001
 _KEYEVENTF_KEYUP = 0x0002
 _MAPVK_VK_TO_VSC = 0
 
+VK_LBUTTON = 0x01
 VK_BACK = 0x08
 VK_RETURN = 0x0D
 VK_CONTROL = 0x11
+VK_ESCAPE = 0x1B
 VK_A = 0x41
 VK_C = 0x43
+VK_L = 0x4C
 VK_T = 0x54
 VK_V = 0x56
 VK_W = 0x57
@@ -154,6 +157,8 @@ def _get_user32() -> Any | None:
         u32.SendMessageW.restype = ctypes.c_ssize_t
         u32.SendInput.argtypes = [wintypes.UINT, ctypes.c_void_p, ctypes.c_int]
         u32.SendInput.restype = wintypes.UINT
+        u32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+        u32.GetAsyncKeyState.restype = ctypes.c_short
         _CACHED_USER32 = u32
     return _CACHED_USER32
 
@@ -480,17 +485,98 @@ def find_active_browser_window(
     return None
 
 
-def open_url_in_existing_browser_tab(
+def wait_for_external_click(
+    timeout_sec: float = 15.0,
+    ignore_hwnds: set[int] | None = None,
+    *,
+    get_key_state_fn: Callable[[int], int] | None = None,
+    get_fg_fn: Callable[[], tuple[int, str]] | None = None,
+    record_fn: Callable[[int, str], bool] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> tuple[int, str] | None:
+    """Poll `VK_LBUTTON` & `VK_ESCAPE` every 15ms (zero hooks/admin) until external click."""
+    u32 = _get_user32()
+    if get_key_state_fn is None and u32 is None:
+        return None
+
+    key_state = get_key_state_fn or (lambda vk: int(u32.GetAsyncKeyState(int(vk))))  # type: ignore[union-attr]
+    fg_getter = get_fg_fn or get_foreground_window_info
+    sleeper = sleep_fn or time.sleep
+
+    with _EXTERNAL_WIN_LOCK:
+        ignored = set(_OWN_VAYU_HWNDS)
+    if ignore_hwnds:
+        ignored.update(int(h) for h in ignore_hwnds if h)
+
+    def _record(hwnd: int, title: str) -> bool:
+        if record_fn is not None:
+            return record_fn(hwnd, title)
+        return record_last_external_window(hwnd, title)
+
+    def _is_down(vk: int) -> bool:
+        return bool(int(key_state(vk)) & 0x8000)
+
+    max_wait = max(0.1, float(timeout_sec))
+    poll_step = 0.015
+    deadline = time.monotonic() + max_wait
+    virtual_elapsed = 0.0
+
+    def _tick(step: float = poll_step) -> bool:
+        nonlocal virtual_elapsed
+        if time.monotonic() >= deadline or virtual_elapsed >= max_wait:
+            return False
+        sleeper(step)
+        virtual_elapsed += step
+        return True
+
+    # Wait until any initiating mouse click is released first
+    while _is_down(VK_LBUTTON):
+        if _is_down(VK_ESCAPE):
+            return None
+        if not _tick():
+            return None
+
+    was_down = False
+    while True:
+        if _is_down(VK_ESCAPE):
+            return None
+
+        down_now = _is_down(VK_LBUTTON)
+        if down_now and not was_down:
+            while _is_down(VK_LBUTTON):
+                if _is_down(VK_ESCAPE):
+                    return None
+                if not _tick():
+                    return None
+
+            sleeper(0.10)
+            virtual_elapsed += 0.10
+            fg_hwnd, fg_title = fg_getter()
+            if fg_hwnd > 0 and fg_hwnd not in ignored and _record(fg_hwnd, fg_title):
+                return (int(fg_hwnd), fg_title)
+            was_down = False
+            if time.monotonic() >= deadline or virtual_elapsed >= max_wait:
+                return None
+            continue
+
+        was_down = down_now
+        if not _tick():
+            return None
+
+
+def _open_url_with_browser_shortcut(
     hwnd: int,
     url: str,
     *,
+    shortcut_vk: int,
+    after_shortcut_sleep: float,
     focus_fn: Callable[[int], bool] | None = None,
     send_combo_fn: Callable[..., None] | None = None,
     clipboard_get_fn: Callable[[], str] | None = None,
     clipboard_set_fn: Callable[[str], None] | None = None,
     sleep_fn: Callable[[float], None] | None = None,
 ) -> bool:
-    """Focus `hwnd` and open `url` inside a new tab (`Ctrl+T` -> `Ctrl+V` -> `Enter`)."""
+    """Focus `hwnd`, copy `url`, press `Ctrl+<shortcut_vk>`, paste, and press `Enter`."""
     if not hwnd or not url.strip():
         return False
 
@@ -503,8 +589,8 @@ def open_url_in_existing_browser_tab(
     try:
         if not safe_clipboard_set(url, clipboard_set_fn):
             return False
-        sender(VK_CONTROL, VK_T)
-        sleeper(0.10)
+        sender(VK_CONTROL, shortcut_vk)
+        sleeper(after_shortcut_sleep)
         sender(VK_CONTROL, VK_V)
         sleeper(0.05)
         sender(VK_RETURN)
@@ -512,6 +598,54 @@ def open_url_in_existing_browser_tab(
         return True
     finally:
         safe_clipboard_set(prev_clipboard, clipboard_set_fn)
+
+
+def open_url_in_existing_browser_tab(
+    hwnd: int,
+    url: str,
+    *,
+    focus_fn: Callable[[int], bool] | None = None,
+    send_combo_fn: Callable[..., None] | None = None,
+    clipboard_get_fn: Callable[[], str] | None = None,
+    clipboard_set_fn: Callable[[str], None] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> bool:
+    """Focus `hwnd` and open `url` inside a new tab (`Ctrl+T` -> `Ctrl+V` -> `Enter`)."""
+    return _open_url_with_browser_shortcut(
+        hwnd,
+        url,
+        shortcut_vk=VK_T,
+        after_shortcut_sleep=0.10,
+        focus_fn=focus_fn,
+        send_combo_fn=send_combo_fn,
+        clipboard_get_fn=clipboard_get_fn,
+        clipboard_set_fn=clipboard_set_fn,
+        sleep_fn=sleep_fn,
+    )
+
+
+def open_url_in_same_browser_tab(
+    hwnd: int,
+    url: str,
+    *,
+    focus_fn: Callable[[int], bool] | None = None,
+    send_combo_fn: Callable[..., None] | None = None,
+    clipboard_get_fn: Callable[[], str] | None = None,
+    clipboard_set_fn: Callable[[str], None] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> bool:
+    """Focus `hwnd` and navigate the current tab via `Ctrl+L` -> `Ctrl+V` -> `Enter`."""
+    return _open_url_with_browser_shortcut(
+        hwnd,
+        url,
+        shortcut_vk=VK_L,
+        after_shortcut_sleep=0.08,
+        focus_fn=focus_fn,
+        send_combo_fn=send_combo_fn,
+        clipboard_get_fn=clipboard_get_fn,
+        clipboard_set_fn=clipboard_set_fn,
+        sleep_fn=sleep_fn,
+    )
 
 
 def _is_browser_window_title(title: str) -> bool:

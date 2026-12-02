@@ -70,6 +70,11 @@ _SITE_IN_BROWSER_HINGLISH_RE = re.compile(
     rf"^{_BROWSERS}\s+(?:me|mein)\s+(.+?)\s+(?:kholo|khol\s+do|open\s+karo)$",
     re.IGNORECASE,
 )
+_SAME_TAB_RE = re.compile(
+    r"^(?:open|go\s+to|visit|navigate(?:\s+to)?|write|type|kholo|chalao)\s+(.+?)\s+"
+    r"(?:in|on)\s+(?:this|the\s+same|same|current|active)\s+tab$",
+    re.IGNORECASE,
+)
 
 # Media / YouTube / Browser controls
 _PLAY_YOUTUBE_RE = re.compile(
@@ -461,6 +466,16 @@ class FastPathRouter:
                         arguments={"browser": browser, "url": site},
                         label=f"open_in_browser({browser})",
                     )
+
+        m = _SAME_TAB_RE.match(cleaned)
+        if m:
+            site = m.group(1).strip().strip('"').strip("'")
+            if site and not _has_forbidden_parts(site) and self._is_valid_site_or_url(site):
+                return FastPathMatch(
+                    tool_name="navigate_current_tab",
+                    arguments={"url": site},
+                    label=f"navigate_current_tab({site})",
+                )
 
         return None
 

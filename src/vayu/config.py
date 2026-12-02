@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
-from pydantic import Field
+from typing import Any
+
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from vayu.paths import resolve_runtime_path
 
 
 class Settings(BaseSettings):
@@ -14,10 +18,23 @@ class Settings(BaseSettings):
     """
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=str(resolve_runtime_path(".env")),
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    @model_validator(mode="after")
+    def _resolve_runtime_paths(self) -> "Settings":
+        for attr in (
+            "MODELS_DIR",
+            "MEMORY_DB_PATH",
+            "BROWSER_PROFILE_DIR",
+            "WAKE_WORD_MODEL_PATH",
+        ):
+            raw = str(getattr(self, attr, "")).strip()
+            if raw and raw != ":memory:":
+                object.__setattr__(self, attr, str(resolve_runtime_path(raw)))
+        return self
 
     OLLAMA_HOST: str = Field(
         default="http://127.0.0.1:11434",
@@ -288,6 +305,17 @@ class Settings(BaseSettings):
     HUD_FOLLOW_CURSOR_SCREEN: bool = Field(
         default=True,
         description="Position the floating HUD near top-center of whichever monitor holds the cursor.",
+    )
+    # Phase 8.5: Click-to-Write target selection
+    CLICK_TO_WRITE_ENABLED: bool = Field(
+        default=True,
+        description="Enable zero-admin Win32 click-target picker for write_where_i_click.",
+    )
+    CLICK_TO_WRITE_TIMEOUT_SEC: float = Field(
+        default=15.0,
+        gt=0.5,
+        le=120.0,
+        description="Seconds to wait for user click before cancelling write_where_i_click.",
     )
 
 

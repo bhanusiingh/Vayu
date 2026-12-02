@@ -8,6 +8,7 @@ from urllib.parse import quote_plus, urlparse
 from vayu.tools.desktop_control import (
     find_active_browser_window,
     open_url_in_existing_browser_tab,
+    open_url_in_same_browser_tab,
 )
 
 WEBSITE_SHORTHANDS: dict[str, str] = {
@@ -52,14 +53,41 @@ def normalize_website_url(url: str) -> str:
     return f"https://{raw}"
 
 
-def _try_open_in_active_browser(target_url: str) -> str | None:
+def _try_open_in_active_browser(
+    target_url: str,
+    *,
+    same_tab: bool = False,
+) -> str | None:
     active = find_active_browser_window("")
     if active is None:
         return None
     hwnd, _title, browser_name = active
-    if open_url_in_existing_browser_tab(hwnd, target_url):
+    opener = (
+        open_url_in_same_browser_tab
+        if same_tab
+        else open_url_in_existing_browser_tab
+    )
+    if opener(hwnd, target_url):
         return browser_name
     return None
+
+
+def navigate_current_tab(url: str) -> str:
+    """Navigate the active browser's CURRENT tab via Ctrl+L -> paste URL -> Enter."""
+    try:
+        normalized = normalize_website_url(url)
+    except ValueError as exc:
+        return f"Error: {exc}"
+
+    reused = _try_open_in_active_browser(normalized, same_tab=True)
+    if reused is not None:
+        return f"Navigated current {reused.title()} tab to {normalized}"
+
+    webbrowser.open(normalized)
+    return f"No active browser tab found; opened website: {normalized}"
+
+
+open_in_current_tab = navigate_current_tab
 
 
 def open_website(url: str) -> str:
@@ -112,8 +140,10 @@ __all__ = [
     "create_browser_profile",
     "discover_browser_profiles",
     "list_browser_profiles",
+    "navigate_current_tab",
     "normalize_website_url",
     "open_in_browser",
+    "open_in_current_tab",
     "open_website",
     "resolve_profile_directory",
     "search_web",

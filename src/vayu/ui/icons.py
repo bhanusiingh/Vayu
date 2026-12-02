@@ -134,6 +134,24 @@ def render_vector_pixmap(
         painter.drawLine(QPointF(s * 0.36, s * 0.36), QPointF(s * 0.50, s * 0.24))
         painter.drawLine(QPointF(s * 0.50, s * 0.24), QPointF(s * 0.64, s * 0.36))
 
+    elif name == "maximize":
+        # Diagonal opposing expand brackets
+        painter.drawLine(QPointF(s * 0.58, s * 0.22), QPointF(s * 0.78, s * 0.22))
+        painter.drawLine(QPointF(s * 0.78, s * 0.22), QPointF(s * 0.78, s * 0.42))
+        painter.drawLine(QPointF(s * 0.55, s * 0.45), QPointF(s * 0.78, s * 0.22))
+        painter.drawLine(QPointF(s * 0.22, s * 0.58), QPointF(s * 0.22, s * 0.78))
+        painter.drawLine(QPointF(s * 0.22, s * 0.78), QPointF(s * 0.42, s * 0.78))
+        painter.drawLine(QPointF(s * 0.45, s * 0.55), QPointF(s * 0.22, s * 0.78))
+
+    elif name == "restore":
+        # Inward collapse brackets
+        painter.drawLine(QPointF(s * 0.56, s * 0.24), QPointF(s * 0.56, s * 0.44))
+        painter.drawLine(QPointF(s * 0.56, s * 0.44), QPointF(s * 0.76, s * 0.44))
+        painter.drawLine(QPointF(s * 0.56, s * 0.44), QPointF(s * 0.78, s * 0.22))
+        painter.drawLine(QPointF(s * 0.24, s * 0.56), QPointF(s * 0.44, s * 0.56))
+        painter.drawLine(QPointF(s * 0.44, s * 0.56), QPointF(s * 0.44, s * 0.76))
+        painter.drawLine(QPointF(s * 0.44, s * 0.56), QPointF(s * 0.22, s * 0.78))
+
     painter.end()
     return pixmap
 

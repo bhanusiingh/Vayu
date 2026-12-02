@@ -225,18 +225,34 @@ def test_build_exe_commands_version_info_and_missing_compiler(
     assert "'DesktopHost.exe'" in ver_text
     assert "'Windows Desktop Utility Service'" in ver_text
 
+    icon_path = build_exe.generate_vayu_icon(tmp_path / "vayu.ico")
+    assert icon_path.is_file()
+    from PIL import Image
+
+    with Image.open(icon_path) as ico:
+        assert ico.format == "ICO"
+        assert {16, 32, 48, 64, 256}.issubset({sz[0] for sz in ico.info.get("sizes", set())})
+
     pyi_cmd = build_exe.build_pyinstaller_command(
         entrypoint=Path("src/vayu/__main__.py"),
         name="DesktopHost",
         version_file=tmp_path / "ver.txt",
         dist_dir=tmp_path / "dist",
         work_dir=tmp_path / "build",
+        icon_file=icon_path,
         onefile=True,
     )
     assert "--noconsole" in pyi_cmd
     assert "--onefile" in pyi_cmd
     assert "DesktopHost" in pyi_cmd
     assert "--version-file" in pyi_cmd
+    assert "--icon" in pyi_cmd
+    assert str(icon_path) in pyi_cmd
+    assert "--collect-data" in pyi_cmd
+    assert "piper" in pyi_cmd
+    assert "faster_whisper" in pyi_cmd
+    assert "--collect-binaries" in pyi_cmd
+    assert "onnxruntime" in pyi_cmd
 
     nui_cmd = build_exe.build_nuitka_command(
         entrypoint=Path("src/vayu/__main__.py"),
@@ -245,11 +261,13 @@ def test_build_exe_commands_version_info_and_missing_compiler(
         company="Local Workstation",
         dist_dir=tmp_path / "dist",
         work_dir=tmp_path / "build",
+        icon_file=icon_path,
         onefile=True,
     )
     assert "--windows-console-mode=disable" in nui_cmd
     assert "--enable-plugin=pyside6" in nui_cmd
     assert "--output-filename=DesktopHost.exe" in nui_cmd
+    assert f"--windows-icon-from-ico={icon_path}" in nui_cmd
     assert "--onefile" in nui_cmd
 
     monkeypatch.setattr(importlib.util, "find_spec", lambda _name: None)

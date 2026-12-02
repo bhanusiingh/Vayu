@@ -20,6 +20,10 @@ _NEGATIVE_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"\b(?:rewrite|type|write|replace|rephrase|paste|draft|improve|edit|likho|badlo)\b.*\b(?:in|into)\s+(?:this\s+|the\s+|my\s+|active\s+)?(?:editor|box|bar|field)\b",
         re.IGNORECASE,
     ),
+    re.compile(
+        r"\b(?:selected\s+text|highlighted\s+text|(?:what\s+i|i\s+have)\s+(?:selected|highlighted)|where\s+i\s+click)\b",
+        re.IGNORECASE,
+    ),
 )
 
 _WEBCAM_PATTERNS: tuple[re.Pattern[str], ...] = (

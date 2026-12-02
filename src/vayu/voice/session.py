@@ -19,6 +19,7 @@ from vayu.config import Settings, get_settings
 from vayu.core.agent import VayuAgent
 from vayu.core.text_utils import SentenceBuffer, split_for_speech
 from vayu.core.types import AgentEvent
+from vayu.tools.active_input import set_click_to_write_notifier
 from vayu.voice.audio import compute_rms, play_chime, record_utterance
 from vayu.voice.interrupt import SpokenInterruptMonitor, is_interrupt_command
 from vayu.voice.stt import FasterWhisperSTT, TranscriptionResult
@@ -199,6 +200,13 @@ class VoiceSession:
                     min_speech_sec=self.settings.VOICE_MIN_SPEECH_SEC,
                     record_fn=self.record_fn,
                 )
+
+    def _on_click_to_write_status(self, _message: str, active: bool) -> None:
+        if not active:
+            return
+        self.console.print("[yellow]Click the target field now (Esc to cancel)...[/]")
+        if not bool(getattr(self.settings, "HUD_SILENT_STEALTH", False)) and self.tts.available:
+            self.tts.speak_async("Click where you want me to write.")
 
     def _play_chime_respecting_stealth(self, kind: str) -> None:
         """Play subtle earcons unless HUD silent stealth is enabled."""
@@ -486,22 +494,26 @@ class VoiceSession:
                 requested_standby=True,
             )
 
-        events = self.agent.run_turn(
-            user_text=cleaned,
-            think=think,
-            confirm_callback=self.confirm_via_voice,
-            voice_mode=True,
-        )
-        (
-            response_text,
-            llm_ttft_ms,
-            fast_path_ms,
-            used_fast_path,
-            tts_synth_ms,
-            tts_first_ms,
-            sentences_spoken,
-            interrupted,
-        ) = self.stream_agent_with_tts(events, render_text=True)
+        set_click_to_write_notifier(self._on_click_to_write_status)
+        try:
+            events = self.agent.run_turn(
+                user_text=cleaned,
+                think=think,
+                confirm_callback=self.confirm_via_voice,
+                voice_mode=True,
+            )
+            (
+                response_text,
+                llm_ttft_ms,
+                fast_path_ms,
+                used_fast_path,
+                tts_synth_ms,
+                tts_first_ms,
+                sentences_spoken,
+                interrupted,
+            ) = self.stream_agent_with_tts(events, render_text=True)
+        finally:
+            set_click_to_write_notifier(None)
 
         summary = VoiceTurnSummary(
             transcript=cleaned,

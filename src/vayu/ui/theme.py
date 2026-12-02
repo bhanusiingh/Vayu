@@ -36,6 +36,7 @@ FONT_MONO_FALLBACK = "Consolas"
 HUD_CORNER_RADIUS = 14
 HUD_WIDTH = 680
 HUD_MAX_HEIGHT = 540
+HUD_FULLSCREEN_MAX_CONTENT_WIDTH = 960
 
 
 def build_hud_stylesheet() -> str:
@@ -61,6 +62,20 @@ def build_hud_stylesheet() -> str:
         background-color: {BG_PRIMARY};
         border: 1px solid {BORDER_SUBTLE};
         border-radius: 0px;
+    }}
+    QFrame#VayuHudContainer[fullscreen="true"] {{
+        background-color: {BG_PRIMARY};
+        border: none;
+        border-radius: 0px;
+    }}
+    QLabel#VayuClickBanner {{
+        background-color: rgba(245, 158, 11, 28);
+        border: 1px solid {STATUS_AMBER};
+        border-radius: 8px;
+        color: {STATUS_AMBER};
+        font-size: 12px;
+        font-weight: 600;
+        padding: 5px 10px;
     }}
 
     QLineEdit#VayuCommandInput {{

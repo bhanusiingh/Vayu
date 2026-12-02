@@ -6,13 +6,19 @@ from vayu.config import Settings, get_settings
 from vayu.memory.store import MemoryStore
 from vayu.tools.browser import (
     list_browser_profiles,
+    navigate_current_tab,
     open_in_browser,
     open_website,
     search_web,
 )
 from vayu.tools.browser_controller import BrowserController
 from vayu.tools.browser_profiles import create_browser_profile
-from vayu.tools.active_input import read_active_textbox, write_to_active_textbox
+from vayu.tools.active_input import (
+    read_active_textbox,
+    read_selected_text,
+    write_to_active_textbox,
+    write_where_i_click,
+)
 from vayu.tools.desktop_control import close_browser_tab
 from vayu.tools.whatsapp import send_whatsapp_message
 from vayu.tools.filesystem import (
@@ -647,6 +653,73 @@ def build_default_registry(
             "required": ["text"],
         },
         handler=write_to_active_textbox,
+    )
+
+    registry.register(
+        name="read_selected_text",
+        description=(
+            "Copy ONLY the user's currently highlighted text from their last active window "
+            "(uses Ctrl+C only, never Ctrl+A). Preserves existing clipboard."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {},
+            "required": [],
+        },
+        handler=read_selected_text,
+    )
+
+    def _write_where_i_click(
+        text: str,
+        replace: bool = False,
+        submit: bool = False,
+    ) -> str:
+        return write_where_i_click(text=text, replace=replace, submit=submit, settings=cfg)
+
+    registry.register(
+        name="write_where_i_click",
+        description=(
+            "Wait for the user to left-click inside ANY external field, chat box, or editor "
+            "(Esc cancels), then paste `text` directly at the cursor while preserving clipboard."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "description": "Text to paste where the user clicks.",
+                },
+                "replace": {
+                    "type": "boolean",
+                    "description": "False (default) inserts at clicked cursor; true clears existing field text first.",
+                },
+                "submit": {
+                    "type": "boolean",
+                    "description": "True only if user explicitly asked to send/submit/press Enter after pasting.",
+                },
+            },
+            "required": ["text"],
+        },
+        handler=_write_where_i_click,
+    )
+
+    registry.register(
+        name="navigate_current_tab",
+        description=(
+            "Navigate the open browser's CURRENT active tab (`Ctrl+L` -> URL -> `Enter`) "
+            "instead of opening a new tab. Use when asked to open/go/write a URL in this/same/current tab."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "Target site shorthand (e.g. 'youtube', 'github') or full domain/URL.",
+                }
+            },
+            "required": ["url"],
+        },
+        handler=navigate_current_tab,
     )
 
     return registry

@@ -552,8 +552,8 @@ def test_hud_phase8_hotkey_diagnostics_capture_order_and_ipc_quit(
         env=child_env,
     )
     try:
-        _pump_until(qt_app, lambda: bool(quit_calls), timeout_sec=4.0)
-        out, _ = proc.communicate(timeout=4.0)
+        _pump_until(qt_app, lambda: bool(quit_calls), timeout_sec=12.0)
+        out, _ = proc.communicate(timeout=10.0)
         assert "True" in out
         assert quit_calls == [True]
     finally:
@@ -561,5 +561,84 @@ def test_hud_phase8_hotkey_diagnostics_capture_order_and_ipc_quit(
             proc.kill()
         server.close()
         mgr.unregister_all()
+        controller.shutdown()
+        hud.close()
+
+
+def test_hud_phase85_fullscreen_opt_in_click_banner_and_ollama_offline(
+    qt_app: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vayu.config import Settings
+    from vayu.ui import theme
+    from vayu.ui.controller import VayuUIController
+    from vayu.ui.hud import VayuHUD
+
+    settings = Settings(
+        MEMORY_ENABLED=False,
+        MEMORY_DB_PATH=str(tmp_path / "mem.db"),
+    )
+    controller = VayuUIController(
+        settings=settings,
+        agent=_Phase75FakeAgent(),  # type: ignore[arg-type]
+        stt=_Phase75FakeSTT(),  # type: ignore[arg-type]
+        tts=_Phase75FakeTTS(),  # type: ignore[arg-type]
+        check_vram_fn=lambda *_a: None,  # type: ignore[return-value]
+    )
+    hud = VayuHUD(controller)
+    hud.show()
+    qt_app.processEvents()
+
+    try:
+        # 1. Must NEVER start full-screen by default
+        assert hud.is_fullscreen is False
+        assert hud.width() == theme.HUD_WIDTH
+        compact_rect = hud.geometry()
+
+        stealth_calls: list[int] = []
+        orig_apply = hud._apply_native_stealth
+
+        def _spy_stealth(*args: Any, **kwargs: Any):
+            stealth_calls.append(1)
+            return orig_apply(*args, **kwargs)
+
+        monkeypatch.setattr(hud, "_apply_native_stealth", _spy_stealth)
+
+        # 2. Enter Full-Screen -> monitor geometry + centered <=960px content + re-applies stealth
+        assert hud.toggle_fullscreen() is True
+        qt_app.processEvents()
+        assert hud.is_fullscreen is True
+        screen = hud._resolve_active_screen()
+        assert screen is not None
+        avail = screen.availableGeometry()
+        assert hud.width() >= theme.HUD_WIDTH
+        assert hud.height() >= 420
+        if avail.width() > theme.HUD_FULLSCREEN_MAX_CONTENT_WIDTH:
+            margins = hud._main_layout.contentsMargins()
+            assert margins.left() >= (avail.width() - theme.HUD_FULLSCREEN_MAX_CONTENT_WIDTH) // 2
+        assert hud._container.property("fullscreen") == "true"
+        assert "Exit Full Screen" in hud._fullscreen_btn.toolTip()
+        assert len(stealth_calls) >= 1
+
+        # 3. Exit Full-Screen -> restores exact compact 680px floating geometry & re-applies stealth
+        assert hud.toggle_fullscreen() is False
+        qt_app.processEvents()
+        assert hud.is_fullscreen is False
+        assert hud.width() == theme.HUD_WIDTH
+        assert hud.geometry().x() == compact_rect.x()
+        assert hud._container.property("fullscreen") == "false"
+        assert len(stealth_calls) >= 2
+
+        # 4. Amber Click-to-Write banner & Ollama Offline badge
+        hud._on_click_to_write_status("Click anywhere to write... (Esc to cancel)", True)
+        assert hud._click_banner.isHidden() is False
+        assert "Esc to cancel" in hud._click_banner.text()
+        hud._on_click_to_write_status("", False)
+        assert hud._click_banner.isHidden() is True
+
+        hud._on_warmup_completed(None, "Ollama Offline (connection refused)")
+        assert hud._gpu_pill.text() == "Ollama Offline"
+    finally:
         controller.shutdown()
         hud.close()

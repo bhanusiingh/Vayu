@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
+import time
+from typing import Any
+
 import httpx
 from pydantic import BaseModel, Field
 
@@ -267,3 +272,64 @@ async def acheck_ollama_health(
             model_present=False,
             error=f"Cannot reach Ollama at {base}: {exc}",
         )
+
+
+def _is_tags_reachable(base_url: str, client: httpx.Client | None = None) -> bool:
+    tags_url = f"{base_url}/api/tags"
+    try:
+        if client is not None:
+            resp = client.get(tags_url, timeout=1.5)
+        else:
+            with httpx.Client(timeout=1.5) as http_client:
+                resp = http_client.get(tags_url)
+        return resp.status_code < 500
+    except Exception:
+        return False
+
+
+def ensure_ollama_running(
+    host: str,
+    wait_sec: float = 8.0,
+    *,
+    client: httpx.Client | None = None,
+    popen_fn: Any = None,
+    which_fn: Any = None,
+    sleep_fn: Any = None,
+) -> bool:
+    """Ensure local Ollama HTTP API is reachable, launching `ollama serve` silently if needed."""
+    base = _normalize_host(host)
+    if _is_tags_reachable(base, client=client):
+        return True
+
+    which = which_fn or shutil.which
+    ollama_exe = which("ollama")
+    if not ollama_exe:
+        return False
+
+    spawner = popen_fn or subprocess.Popen
+    sleeper = sleep_fn or time.sleep
+    popen_kwargs: dict[str, Any] = {
+        "shell": False,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if create_no_window:
+        popen_kwargs["creationflags"] = create_no_window
+
+    try:
+        spawner([ollama_exe, "serve"], **popen_kwargs)
+    except Exception:
+        return False
+
+    poll_interval = 0.4
+    max_wait = max(0.2, float(wait_sec))
+    deadline = time.monotonic() + max_wait
+    virtual_elapsed = 0.0
+    while True:
+        if _is_tags_reachable(base, client=client):
+            return True
+        if time.monotonic() >= deadline or virtual_elapsed >= max_wait:
+            return False
+        sleeper(poll_interval)
+        virtual_elapsed += poll_interval
