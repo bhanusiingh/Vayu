@@ -1,4 +1,4 @@
-"""Dual-mode Stealth Cursor Engine (virtual overlay + instant restore vs guarded real control)."""
+"""Dual-mode Stealth Cursor Engine with DPI-aware SendInput, norm1000 mapping, and virtual pointer."""
 
 from __future__ import annotations
 
@@ -12,8 +12,10 @@ from collections.abc import Callable
 from typing import Any
 
 from vayu.config import Settings, get_settings
+from vayu.tools.desktop_control import focus_hwnd, is_own_vayu_hwnd
 
 _INPUT_MOUSE = 0
+_MOUSEEVENTF_MOVE = 0x0001
 _MOUSEEVENTF_LEFTDOWN = 0x0002
 _MOUSEEVENTF_LEFTUP = 0x0004
 _MOUSEEVENTF_RIGHTDOWN = 0x0008
@@ -21,6 +23,8 @@ _MOUSEEVENTF_RIGHTUP = 0x0010
 _MOUSEEVENTF_MIDDLEDOWN = 0x0020
 _MOUSEEVENTF_MIDDLEUP = 0x0040
 _MOUSEEVENTF_WHEEL = 0x0800
+_MOUSEEVENTF_VIRTUALDESK = 0x4000
+_MOUSEEVENTF_ABSOLUTE = 0x8000
 _WHEEL_DELTA = 120
 
 _SM_XVIRTUALSCREEN = 76
@@ -28,7 +32,20 @@ _SM_YVIRTUALSCREEN = 77
 _SM_CXVIRTUALSCREEN = 78
 _SM_CYVIRTUALSCREEN = 79
 _VK_ESCAPE = 0x1B
+_GA_ROOT = 2
+_GWL_EXSTYLE = -20
+_WS_EX_TRANSPARENT = 0x00000020
+_SW_HIDE = 0
+_SW_SHOWNOACTIVATE = 4
+
 _STEP_INTERVAL_SEC = 0.012
+_PRE_CLICK_HOVER_SEC = 0.045
+_CLICK_HOLD_SEC = 0.045
+_POST_CLICK_RESTORE_SEC = 0.075
+_FOCUS_SETTLE_SEC = 0.060
+
+_DPI_LOCK = threading.Lock()
+_DPI_INITIALIZED = False
 
 _NOTIFY_LOCK = threading.Lock()
 _MODE_NOTIFIER: Callable[[str], None] | None = None
@@ -79,6 +96,74 @@ class _INPUT(ctypes.Structure):
     ]
 
 
+def ensure_dpi_aware() -> None:
+    """Enable Per-Monitor DPI Awareness v2 idempotently before reading metrics or sending input."""
+    global _DPI_INITIALIZED
+    if sys.platform != "win32":
+        return
+    with _DPI_LOCK:
+        if _DPI_INITIALIZED:
+            return
+        try:
+            u32 = ctypes.windll.user32
+            if hasattr(u32, "SetProcessDpiAwarenessContext"):
+                # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == (DPI_AWARENESS_CONTEXT)-4
+                u32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+                _DPI_INITIALIZED = True
+                return
+        except Exception:
+            pass
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            _DPI_INITIALIZED = True
+            return
+        except Exception:
+            pass
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+        _DPI_INITIALIZED = True
+
+
+def norm1000_to_pixel(
+    x: float,
+    y: float,
+    bounds: tuple[int, int, int, int],
+) -> tuple[int, int]:
+    """Convert normalized 0..1000 coordinates into physical virtual-screen pixel coordinates."""
+    vx, vy, vw, vh = bounds
+    nx = max(0.0, min(1000.0, float(x)))
+    ny = max(0.0, min(1000.0, float(y)))
+    px = int(vx) + int(round((nx / 1000.0) * max(1, int(vw) - 1)))
+    py = int(vy) + int(round((ny / 1000.0) * max(1, int(vh) - 1)))
+    return (px, py)
+
+
+def pixel_to_norm1000(
+    px: int,
+    py: int,
+    bounds: tuple[int, int, int, int],
+) -> tuple[int, int]:
+    """Convert physical virtual-screen pixel coordinates to normalized 0..1000 coordinates."""
+    vx, vy, vw, vh = bounds
+    nx = int(round(((int(px) - int(vx)) / max(1, int(vw) - 1)) * 1000.0))
+    ny = int(round(((int(py) - int(vy)) / max(1, int(vh) - 1)) * 1000.0))
+    return (max(0, min(1000, nx)), max(0, min(1000, ny)))
+
+
+def to_virtual_absolute(
+    px: int,
+    py: int,
+    bounds: tuple[int, int, int, int],
+) -> tuple[int, int]:
+    """Map physical virtual-desktop pixels into SendInput 0..65535 absolute virtual space."""
+    vx, vy, vw, vh = bounds
+    abs_x = int(round(((int(px) - int(vx)) * 65535.0) / max(1, int(vw) - 1)))
+    abs_y = int(round(((int(py) - int(vy)) * 65535.0) / max(1, int(vh) - 1)))
+    return (max(0, min(65535, abs_x)), max(0, min(65535, abs_y)))
+
+
 def set_cursor_notifiers(
     *,
     mode_cb: Callable[[str], None] | None = None,
@@ -114,6 +199,7 @@ def _emit_overlay(kind: str, x: int, y: int, visible: bool) -> None:
 def _default_get_virtual_bounds() -> tuple[int, int, int, int]:
     if sys.platform != "win32":
         return (0, 0, 1920, 1080)
+    ensure_dpi_aware()
     u32 = ctypes.windll.user32
     vx = int(u32.GetSystemMetrics(_SM_XVIRTUALSCREEN))
     vy = int(u32.GetSystemMetrics(_SM_YVIRTUALSCREEN))
@@ -125,16 +211,42 @@ def _default_get_virtual_bounds() -> tuple[int, int, int, int]:
 def _default_get_cursor_pos() -> tuple[int, int]:
     if sys.platform != "win32":
         return (0, 0)
+    ensure_dpi_aware()
     pt = wintypes.POINT()
     if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
         return (int(pt.x), int(pt.y))
     return (0, 0)
 
 
+def _send_absolute_move(
+    u32: Any,
+    px: int,
+    py: int,
+    bounds: tuple[int, int, int, int],
+) -> None:
+    abs_x, abs_y = to_virtual_absolute(px, py, bounds)
+    inp = _INPUT()
+    inp.type = _INPUT_MOUSE
+    inp.union.mi = _MOUSEINPUT(
+        abs_x,
+        abs_y,
+        0,
+        _MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE | _MOUSEEVENTF_VIRTUALDESK,
+        0,
+        None,
+    )
+    arr = (_INPUT * 1)(inp)
+    u32.SendInput(1, arr, ctypes.sizeof(_INPUT))
+
+
 def _default_set_cursor_pos(x: int, y: int) -> bool:
     if sys.platform != "win32":
         return False
-    return bool(ctypes.windll.user32.SetCursorPos(int(x), int(y)))
+    ensure_dpi_aware()
+    bounds = _default_get_virtual_bounds()
+    u32 = ctypes.windll.user32
+    _send_absolute_move(u32, int(x), int(y), bounds)
+    return bool(u32.SetCursorPos(int(x), int(y)))
 
 
 def _default_is_escape_pressed() -> bool:
@@ -143,9 +255,22 @@ def _default_is_escape_pressed() -> bool:
     return bool(ctypes.windll.user32.GetAsyncKeyState(_VK_ESCAPE) & 0x8000)
 
 
-def _default_send_mouse_input(kind: str, *, button: str = "left", delta: int = 0) -> None:
-    if sys.platform != "win32":
+def _default_send_mouse_input(
+    kind: str,
+    *,
+    button: str = "left",
+    delta: int = 0,
+    dwell_sec: float = _CLICK_HOLD_SEC,
+    user32: Any | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> None:
+    if user32 is None and sys.platform != "win32":
         return
+    if user32 is None:
+        ensure_dpi_aware()
+    u32 = user32 or ctypes.windll.user32
+    sleeper = sleep_fn or time.sleep
+
     btn = button.strip().lower()
     down_flag = {
         "left": _MOUSEEVENTF_LEFTDOWN,
@@ -158,33 +283,118 @@ def _default_send_mouse_input(kind: str, *, button: str = "left", delta: int = 0
         "middle": _MOUSEEVENTF_MIDDLEUP,
     }.get(btn, _MOUSEEVENTF_LEFTUP)
 
-    u32 = ctypes.windll.user32
-    events: list[_INPUT] = []
-
-    def _append(flags: int, mouse_data: int = 0) -> None:
+    def _emit_single(flags: int, mouse_data: int = 0) -> None:
         inp = _INPUT()
         inp.type = _INPUT_MOUSE
         inp.union.mi = _MOUSEINPUT(0, 0, mouse_data & 0xFFFFFFFF, flags, 0, None)
-        events.append(inp)
+        arr = (_INPUT * 1)(inp)
+        u32.SendInput(1, arr, ctypes.sizeof(_INPUT))
 
     if kind == "down":
-        _append(down_flag)
+        _emit_single(down_flag)
     elif kind == "up":
-        _append(up_flag)
+        _emit_single(up_flag)
     elif kind == "wheel":
-        _append(_MOUSEEVENTF_WHEEL, int(delta) * _WHEEL_DELTA)
+        _emit_single(_MOUSEEVENTF_WHEEL, int(delta) * _WHEEL_DELTA)
     elif kind == "double_click":
-        _append(down_flag)
-        _append(up_flag)
-        _append(down_flag)
-        _append(up_flag)
+        _emit_single(down_flag)
+        if dwell_sec > 0:
+            sleeper(dwell_sec)
+        _emit_single(up_flag)
+        if dwell_sec > 0:
+            sleeper(0.030)
+        _emit_single(down_flag)
+        if dwell_sec > 0:
+            sleeper(dwell_sec)
+        _emit_single(up_flag)
     else:
-        _append(down_flag)
-        _append(up_flag)
+        _emit_single(down_flag)
+        if dwell_sec > 0:
+            sleeper(dwell_sec)
+        _emit_single(up_flag)
 
-    if events:
-        arr = (_INPUT * len(events))(*events)
-        u32.SendInput(len(events), arr, ctypes.sizeof(_INPUT))
+
+def _read_window_title(u32: Any, hwnd: int) -> str:
+    if not hwnd:
+        return ""
+    length = int(u32.GetWindowTextLengthW(wintypes.HWND(hwnd)) or 0)
+    if length <= 0:
+        return ""
+    buf = ctypes.create_unicode_buffer(length + 1)
+    u32.GetWindowTextW(wintypes.HWND(hwnd), buf, length + 1)
+    return buf.value.strip()
+
+
+def _default_prepare_target(
+    px: int,
+    py: int,
+    *,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> tuple[str, Callable[[], None] | None]:
+    """Ensure `(px, py)` is unobstructed by Vayu HUD and target window is focused."""
+    if sys.platform != "win32":
+        return ("", None)
+    ensure_dpi_aware()
+    u32 = ctypes.windll.user32
+    sleeper = sleep_fn or time.sleep
+
+    restore_callbacks: list[Callable[[], None]] = []
+
+    def _query_root_at(x: int, y: int) -> int:
+        pt_h = int(u32.WindowFromPoint(wintypes.POINT(int(x), int(y))) or 0)
+        if not pt_h:
+            return 0
+        anc = int(u32.GetAncestor(wintypes.HWND(pt_h), _GA_ROOT) or 0)
+        return anc or pt_h
+
+    root = _query_root_at(px, py)
+    # Guard against clicking Vayu's own floating HUD if it happens to overlap `(px, py)`
+    if root and is_own_vayu_hwnd(root):
+        get_ptr = getattr(u32, "GetWindowLongPtrW", None) or getattr(u32, "GetWindowLongW")
+        set_ptr = getattr(u32, "SetWindowLongPtrW", None) or getattr(u32, "SetWindowLongW")
+        get_ptr.restype = ctypes.c_ssize_t
+        set_ptr.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        set_ptr.restype = ctypes.c_ssize_t
+
+        old_ex = int(get_ptr(wintypes.HWND(root), _GWL_EXSTYLE))
+        set_ptr(wintypes.HWND(root), _GWL_EXSTYLE, old_ex | _WS_EX_TRANSPARENT)
+
+        def _restore_ex(target_h: int = root, prev_ex: int = old_ex) -> None:
+            try:
+                set_ptr(wintypes.HWND(target_h), _GWL_EXSTYLE, prev_ex)
+            except Exception:
+                pass
+
+        restore_callbacks.append(_restore_ex)
+        root_after = _query_root_at(px, py)
+        if root_after and is_own_vayu_hwnd(root_after):
+            u32.ShowWindow(wintypes.HWND(root_after), _SW_HIDE)
+
+            def _restore_vis(target_h: int = root_after) -> None:
+                try:
+                    u32.ShowWindow(wintypes.HWND(target_h), _SW_SHOWNOACTIVATE)
+                except Exception:
+                    pass
+
+            restore_callbacks.append(_restore_vis)
+            root = _query_root_at(px, py)
+        else:
+            root = root_after
+
+    title = ""
+    if root and not is_own_vayu_hwnd(root):
+        title = _read_window_title(u32, root)
+        fg_raw = int(u32.GetForegroundWindow() or 0)
+        fg_root = int(u32.GetAncestor(wintypes.HWND(fg_raw), _GA_ROOT) or fg_raw) if fg_raw else 0
+        if root != fg_root and title:
+            focus_hwnd(root)
+            sleeper(_FOCUS_SETTLE_SEC)
+
+    def _restore_all() -> None:
+        for fn in reversed(restore_callbacks):
+            fn()
+
+    return (title, _restore_all if restore_callbacks else None)
 
 
 def _ease_out_cubic(t: float) -> float:
@@ -207,6 +417,7 @@ class CursorController:
         sleep_fn: Callable[[float], None] | None = None,
         overlay_notify_fn: Callable[[str, int, int, bool], None] | None = None,
         mode_notify_fn: Callable[[str], None] | None = None,
+        prepare_target_fn: Callable[[int, int], tuple[str, Callable[[], None] | None]] | None = None,
     ) -> None:
         cfg = settings or get_settings()
         raw_mode = str(getattr(cfg, "CURSOR_MODE", "virtual")).strip().lower()
@@ -222,6 +433,15 @@ class CursorController:
         self._sleep = sleep_fn or time.sleep
         self._overlay_cb = overlay_notify_fn
         self._mode_cb = mode_notify_fn
+        if prepare_target_fn is not None:
+            self._prepare_target = prepare_target_fn
+        elif set_cursor_pos_fn is not None or get_cursor_pos_fn is not None:
+            # Isolated mock runs avoid hitting live Win32 desktop windows
+            self._prepare_target = lambda _px, _py: ("", None)
+        else:
+            self._prepare_target = lambda px, py: _default_prepare_target(
+                px, py, sleep_fn=self._sleep
+            )
 
         self._lock = threading.Lock()
         self._cancel_event = threading.Event()
@@ -267,8 +487,8 @@ class CursorController:
         label = "Vayu Virtual (Stealth)" if target_mode == "virtual" else "Real Hardware Cursor"
         return f"Cursor mode set to {target_mode} ({label})."
 
-    def _clamp(self, x: int, y: int) -> tuple[int, int]:
-        vx, vy, vw, vh = self._get_bounds()
+    def _clamp(self, x: int, y: int, bounds: tuple[int, int, int, int] | None = None) -> tuple[int, int]:
+        vx, vy, vw, vh = bounds or self._get_bounds()
         cx = max(vx, min(int(x), vx + vw - 1))
         cy = max(vy, min(int(y), vy + vh - 1))
         return (cx, cy)
@@ -318,6 +538,7 @@ class CursorController:
         dx: int = 0,
         dy: int = 0,
         scroll_amount: int = 0,
+        coord_space: str = "pixel",
     ) -> str:
         """Execute virtual or human-yielded real pointer movement, click, drag, or scroll."""
         act = " ".join((action or "").strip().lower().split()).replace("-", "_")
@@ -332,39 +553,64 @@ class CursorController:
                 "'right_click', 'drag', 'scroll', or 'position'."
             )
 
+        space = " ".join((coord_space or "pixel").strip().lower().split())
+        if space not in {"norm1000", "pixel"}:
+            return "Error: Unsupported coord_space. Use 'norm1000' or 'pixel'."
+
         with self._lock:
             mode = self._mode
+            bounds = self._get_bounds()
             cur_hw = self._get_pos()
             if act == "position":
-                v_note = f" | Virtual cursor: {self._virtual_pos}" if (mode == "virtual" and self._virtual_pos) else ""
-                return f"Cursor position: ({cur_hw[0]}, {cur_hw[1]}) [mode={mode}]{v_note}"
+                nx_hw, ny_hw = pixel_to_norm1000(cur_hw[0], cur_hw[1], bounds)
+                v_note = (
+                    f" | Virtual cursor: {self._virtual_pos}"
+                    if (mode == "virtual" and self._virtual_pos)
+                    else ""
+                )
+                return f"Cursor position: ({cur_hw[0]}, {cur_hw[1]}) [norm ({nx_hw}, {ny_hw}), mode={mode}]{v_note}"
 
             self._cancel_event.clear()
-            base_pos = self._virtual_pos if (mode == "virtual" and self._virtual_pos is not None) else cur_hw
+            base_pos = (
+                self._virtual_pos
+                if (mode == "virtual" and self._virtual_pos is not None)
+                else cur_hw
+            )
+
+            eff_dx = int(round((dx / 1000.0) * max(1, bounds[2] - 1))) if (space == "norm1000" and dx != 0) else int(dx)
+            eff_dy = int(round((dy / 1000.0) * max(1, bounds[3] - 1))) if (space == "norm1000" and dy != 0) else int(dy)
 
             if x is not None and y is not None:
-                tx, ty = self._clamp(x, y)
+                if space == "norm1000":
+                    tx, ty = norm1000_to_pixel(x, y, bounds)
+                else:
+                    tx, ty = self._clamp(x, y, bounds)
             elif act == "drag":
-                tx, ty = self._clamp(base_pos[0], base_pos[1])
-            elif dx != 0 or dy != 0:
-                tx, ty = self._clamp(base_pos[0] + int(dx), base_pos[1] + int(dy))
+                tx, ty = self._clamp(base_pos[0], base_pos[1], bounds)
+            elif eff_dx != 0 or eff_dy != 0:
+                tx, ty = self._clamp(base_pos[0] + eff_dx, base_pos[1] + eff_dy, bounds)
             else:
-                tx, ty = self._clamp(base_pos[0], base_pos[1])
+                tx, ty = self._clamp(base_pos[0], base_pos[1], bounds)
+
+            nx_t, ny_t = pixel_to_norm1000(tx, ty, bounds)
 
             if mode == "virtual":
                 if act == "move":
                     if not self._glide_virtual(base_pos, (tx, ty)):
                         return "Virtual cursor move cancelled."
-                    return f"Moved Vayu virtual cursor to ({tx}, {ty})."
+                    return f"Moved Vayu virtual cursor to pixel ({tx}, {ty}) [norm ({nx_t}, {ny_t})]."
 
                 if not self._glide_virtual(base_pos, (tx, ty)):
                     return "Virtual cursor action cancelled."
 
+                target_win, restore_hud = self._prepare_target(tx, ty)
+                win_note = f" on window '{target_win}'" if target_win else ""
                 orig_x, orig_y = self._get_pos()
                 try:
                     if act == "drag":
-                        end_x, end_y = self._clamp(tx + int(dx), ty + int(dy))
+                        end_x, end_y = self._clamp(tx + eff_dx, ty + eff_dy, bounds)
                         self._set_pos(tx, ty)
+                        self._sleep(_PRE_CLICK_HOVER_SEC)
                         self._send_mouse("down", button=btn)
                         try:
                             if not self._glide_virtual((tx, ty), (end_x, end_y)):
@@ -372,48 +618,68 @@ class CursorController:
                             self._set_pos(end_x, end_y)
                         finally:
                             self._send_mouse("up", button=btn)
+                        self._sleep(_POST_CLICK_RESTORE_SEC)
                         self._notify_overlay("click", end_x, end_y, True)
-                        return f"Virtual drag from ({tx}, {ty}) to ({end_x}, {end_y}) completed."
+                        return f"Virtual drag from ({tx}, {ty}) to ({end_x}, {end_y}){win_note} completed."
 
                     self._set_pos(tx, ty)
+                    self._sleep(_PRE_CLICK_HOVER_SEC)
                     if act == "scroll":
                         delta = int(scroll_amount) if scroll_amount != 0 else -3
                         self._send_mouse("wheel", delta=delta)
+                        self._sleep(_POST_CLICK_RESTORE_SEC)
                         self._notify_overlay("click", tx, ty, True)
-                        return f"Scrolled {delta} ticks at ({tx}, {ty}) via virtual cursor."
+                        return (
+                            f"Scrolled {delta} ticks at pixel ({tx}, {ty}) "
+                            f"[norm ({nx_t}, {ny_t})]{win_note} via virtual cursor."
+                        )
 
                     kind = "double_click" if act == "double_click" else "click"
                     self._send_mouse(kind, button=btn)
+                    self._sleep(_POST_CLICK_RESTORE_SEC)
                     self._notify_overlay("click", tx, ty, True)
-                    return f"Executed virtual {btn} {act.replace('_', ' ')} at ({tx}, {ty})."
+                    return (
+                        f"Executed virtual {btn} {act.replace('_', ' ')} at pixel ({tx}, {ty}) "
+                        f"[norm ({nx_t}, {ny_t})]{win_note}."
+                    )
                 finally:
                     self._set_pos(orig_x, orig_y)
+                    if restore_hud is not None:
+                        restore_hud()
 
             # Real hardware cursor mode with instant human override detection
             if not self._glide_real(cur_hw, (tx, ty)):
                 return "Cursor control yielded to user."
 
             if act == "move":
-                return f"Moved cursor to ({tx}, {ty})."
+                return f"Moved cursor to pixel ({tx}, {ty}) [norm ({nx_t}, {ny_t})]."
 
-            if act == "drag":
-                end_x, end_y = self._clamp(tx + int(dx), ty + int(dy))
-                self._send_mouse("down", button=btn)
-                try:
-                    if not self._glide_real((tx, ty), (end_x, end_y)):
-                        return "Cursor control yielded to user."
-                finally:
-                    self._send_mouse("up", button=btn)
-                return f"Dragged {btn} button from ({tx}, {ty}) to ({end_x}, {end_y})."
+            target_win, restore_hud = self._prepare_target(tx, ty)
+            win_note = f" on window '{target_win}'" if target_win else ""
+            try:
+                if act == "drag":
+                    end_x, end_y = self._clamp(tx + eff_dx, ty + eff_dy, bounds)
+                    self._sleep(_PRE_CLICK_HOVER_SEC)
+                    self._send_mouse("down", button=btn)
+                    try:
+                        if not self._glide_real((tx, ty), (end_x, end_y)):
+                            return "Cursor control yielded to user."
+                    finally:
+                        self._send_mouse("up", button=btn)
+                    return f"Dragged {btn} button from ({tx}, {ty}) to ({end_x}, {end_y}){win_note}."
 
-            if act == "scroll":
-                delta = int(scroll_amount) if scroll_amount != 0 else -3
-                self._send_mouse("wheel", delta=delta)
-                return f"Scrolled {delta} ticks at ({tx}, {ty})."
+                self._sleep(_PRE_CLICK_HOVER_SEC)
+                if act == "scroll":
+                    delta = int(scroll_amount) if scroll_amount != 0 else -3
+                    self._send_mouse("wheel", delta=delta)
+                    return f"Scrolled {delta} ticks at pixel ({tx}, {ty}) [norm ({nx_t}, {ny_t})]{win_note}."
 
-            kind = "double_click" if act == "double_click" else "click"
-            self._send_mouse(kind, button=btn)
-            return f"Clicked ({btn}, {act.replace('_', ' ')}) at ({tx}, {ty})."
+                kind = "double_click" if act == "double_click" else "click"
+                self._send_mouse(kind, button=btn)
+                return f"Clicked {btn} at pixel ({tx}, {ty}) [norm ({nx_t}, {ny_t})]{win_note}."
+            finally:
+                if restore_hud is not None:
+                    restore_hud()
 
 
 _DEFAULT_CTRL_LOCK = threading.Lock()
@@ -456,6 +722,7 @@ def mouse_action(
     dx: int = 0,
     dy: int = 0,
     scroll_amount: int = 0,
+    coord_space: str = "pixel",
 ) -> str:
     """Perform a desktop pointer movement, click, drag, or scroll via active cursor mode."""
     return get_default_cursor_controller().mouse_action(
@@ -466,6 +733,7 @@ def mouse_action(
         dx=dx,
         dy=dy,
         scroll_amount=scroll_amount,
+        coord_space=coord_space,
     )
 
 

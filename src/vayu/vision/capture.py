@@ -12,12 +12,41 @@ from datetime import datetime
 from typing import Literal
 
 import mss
-from PIL import Image, ImageGrab
+from PIL import Image, ImageDraw, ImageFont, ImageGrab
 
 from vayu.tools.filesystem import resolve_user_path
 from vayu.tools.safety import is_protected_write_path
 
 VisionSource = Literal["screen", "window", "webcam"]
+
+
+def draw_click_grid(img: Image.Image) -> Image.Image:
+    """Overlay a semi-transparent normalized 0-1000 grid with 100-unit edge labels onto `img`."""
+    base = img.convert("RGBA")
+    overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    font = ImageFont.load_default()
+    w, h = base.size
+    if w < 16 or h < 16:
+        return base.convert("RGB")
+
+    line_color = (56, 189, 248, 95)
+    pill_bg = (11, 15, 25, 175)
+    label_fg = (224, 242, 254, 230)
+
+    for step in range(100, 1000, 100):
+        px = int(round((step / 1000.0) * max(1, w - 1)))
+        py = int(round((step / 1000.0) * max(1, h - 1)))
+        draw.line([(px, 0), (px, h - 1)], fill=line_color, width=1)
+        draw.line([(0, py), (w - 1, py)], fill=line_color, width=1)
+
+        txt = str(step)
+        draw.rectangle([px + 2, 2, px + 26, 15], fill=pill_bg)
+        draw.text((px + 4, 3), txt, fill=label_fg, font=font)
+        draw.rectangle([2, py + 2, 26, py + 15], fill=pill_bg)
+        draw.text((4, py + 3), txt, fill=label_fg, font=font)
+
+    return Image.alpha_composite(base, overlay).convert("RGB")
 
 
 @dataclass(frozen=True)
@@ -36,17 +65,28 @@ class CapturedImage:
 def _encode_pil_image(
     img: Image.Image,
     *,
-    max_width: int = 960,
+    max_width: int = 1280,
+    max_height: int | None = None,
     quality: int = 82,
     source: str = "screen",
     label: str = "",
     capture_ms: float = 0.0,
+    click_grid: bool = False,
 ) -> CapturedImage:
-    """Resize preserving aspect ratio, convert to RGB JPEG, and base64-encode."""
+    """Resize preserving aspect ratio, optionally overlay 0-1000 click grid, JPEG encode."""
     rgb = img.convert("RGB") if img.mode != "RGB" else img
+    scale = 1.0
     if max_width > 0 and rgb.width > max_width:
-        new_height = max(1, int(round(rgb.height * (max_width / float(rgb.width)))))
-        rgb = rgb.resize((max_width, new_height), Image.Resampling.LANCZOS)
+        scale = min(scale, max_width / float(rgb.width))
+    if max_height is not None and max_height > 0 and rgb.height > max_height:
+        scale = min(scale, max_height / float(rgb.height))
+    if scale < 1.0:
+        new_width = max(1, int(round(rgb.width * scale)))
+        new_height = max(1, int(round(rgb.height * scale)))
+        rgb = rgb.resize((new_width, new_height), Image.Resampling.LANCZOS)
+
+    if click_grid:
+        rgb = draw_click_grid(rgb)
 
     buf = io.BytesIO()
     rgb.save(buf, format="JPEG", quality=max(30, min(int(quality), 100)), optimize=True)
@@ -92,8 +132,10 @@ def _grab_region(sct: object, region: dict[str, int]) -> Image.Image:
 def capture_screen(
     monitor: int = 1,
     *,
-    max_width: int = 960,
+    max_width: int = 1280,
+    max_height: int | None = None,
     quality: int = 82,
+    click_grid: bool = False,
 ) -> CapturedImage:
     """Capture a full display monitor quickly via `mss`."""
     t0 = time.perf_counter()
@@ -109,10 +151,12 @@ def capture_screen(
     return _encode_pil_image(
         img,
         max_width=max_width,
+        max_height=max_height,
         quality=quality,
         source="screen",
         label=f"Monitor {idx}",
         capture_ms=elapsed_ms,
+        click_grid=click_grid,
     )
 
 
@@ -164,8 +208,10 @@ def _get_foreground_window_info() -> tuple[str, tuple[int, int, int, int] | None
 
 def capture_active_window(
     *,
-    max_width: int = 960,
+    max_width: int = 1280,
+    max_height: int | None = None,
     quality: int = 82,
+    click_grid: bool = False,
 ) -> CapturedImage:
     """Capture the focused Windows 11 foreground window, falling back cleanly to primary screen."""
     t0 = time.perf_counter()
@@ -205,10 +251,12 @@ def capture_active_window(
     return _encode_pil_image(
         img,
         max_width=max_width,
+        max_height=max_height,
         quality=quality,
         source="window",
         label=label,
         capture_ms=elapsed_ms,
+        click_grid=click_grid,
     )
 
 
@@ -260,25 +308,41 @@ def capture_webcam(
 def capture_by_mode(
     mode: VisionSource,
     *,
-    max_width: int = 960,
+    max_width: int = 1280,
+    max_height: int | None = None,
     quality: int = 82,
     camera_index: int = 0,
     webcam_max_width: int = 640,
+    click_grid: bool = False,
 ) -> CapturedImage:
     """Dispatch a vision capture by source mode (`screen`, `window`, or `webcam`)."""
+    eff_width = max(max_width, 1280) if click_grid else max_width
+    eff_height = (max(max_height, 720) if (click_grid and max_height is not None and max_height > 0) else max_height)
     if mode == "window":
-        return capture_active_window(max_width=max_width, quality=quality)
+        return capture_active_window(
+            max_width=eff_width,
+            max_height=eff_height,
+            quality=quality,
+            click_grid=click_grid,
+        )
     if mode == "webcam":
         cam_width = min(max_width, webcam_max_width)
         return capture_webcam(camera_index=camera_index, max_width=cam_width, quality=quality)
-    return capture_screen(monitor=1, max_width=max_width, quality=quality)
+    return capture_screen(
+        monitor=1,
+        max_width=eff_width,
+        max_height=eff_height,
+        quality=quality,
+        click_grid=click_grid,
+    )
 
 
 def save_screenshot(
     file_path: str = "",
     mode: str = "screen",
     *,
-    max_width: int = 960,
+    max_width: int = 1280,
+    max_height: int | None = None,
     quality: int = 82,
 ) -> str:
     """Capture screen or active window and save it cleanly to disk."""
@@ -298,9 +362,9 @@ def save_screenshot(
 
     mode_norm = mode.strip().lower()
     captured = (
-        capture_active_window(max_width=max_width, quality=quality)
+        capture_active_window(max_width=max_width, max_height=max_height, quality=quality)
         if mode_norm == "window"
-        else capture_screen(monitor=1, max_width=max_width, quality=quality)
+        else capture_screen(monitor=1, max_width=max_width, max_height=max_height, quality=quality)
     )
 
     resolved.parent.mkdir(parents=True, exist_ok=True)

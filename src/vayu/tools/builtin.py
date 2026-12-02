@@ -36,6 +36,7 @@ from vayu.tools.cursor_control import (
     mouse_action,
     set_cursor_mode,
 )
+from vayu.tools.screen_grounding import click_screen_text, click_ui_element
 from vayu.tools.system import (
     get_current_time,
     get_system_info,
@@ -489,6 +490,7 @@ def build_default_registry(
             file_path=file_path,
             mode=mode,
             max_width=cfg.VISION_MAX_WIDTH,
+            max_height=cfg.effective_vision_max_height(),
             quality=cfg.VISION_JPEG_QUALITY,
         )
 
@@ -800,11 +802,33 @@ def build_default_registry(
         handler=set_cursor_mode,
     )
 
+    def _llm_mouse_action(
+        action: str,
+        x: int | None = None,
+        y: int | None = None,
+        button: str = "left",
+        dx: int = 0,
+        dy: int = 0,
+        scroll_amount: int = 0,
+        coord_space: str = "norm1000",
+    ) -> str:
+        return mouse_action(
+            action=action,
+            x=x,
+            y=y,
+            button=button,
+            dx=dx,
+            dy=dy,
+            scroll_amount=scroll_amount,
+            coord_space=coord_space,
+        )
+
     registry.register(
         name="mouse_action",
         description=(
-            "Move, click, double-click, right-click, drag, scroll, or read desktop cursor coordinates "
-            "using the active cursor mode ('virtual' stealth overlay or guarded 'real' hardware cursor)."
+            "Move, click, double-click, right-click, drag, scroll, or read desktop cursor coordinates. "
+            "Defaults to normalized 0-1000 visual grid coordinates ('norm1000') for unlabeled icons/graphics. "
+            "Prefer click_screen_text for visible text/MCQs or click_ui_element for window Chrome controls."
         ),
         parameters={
             "type": "object",
@@ -814,8 +838,8 @@ def build_default_registry(
                     "enum": ["move", "click", "double_click", "right_click", "drag", "scroll", "position"],
                     "description": "Pointer action to perform.",
                 },
-                "x": {"type": "integer", "description": "Optional screen X coordinate."},
-                "y": {"type": "integer", "description": "Optional screen Y coordinate."},
+                "x": {"type": "integer", "description": "Horizontal coordinate (0-1000 in norm1000, or screen X pixel)."},
+                "y": {"type": "integer", "description": "Vertical coordinate (0-1000 in norm1000, or screen Y pixel)."},
                 "button": {
                     "type": "string",
                     "enum": ["left", "right", "middle"],
@@ -827,10 +851,66 @@ def build_default_registry(
                     "type": "integer",
                     "description": "Wheel scroll ticks (positive up, negative down).",
                 },
+                "coord_space": {
+                    "type": "string",
+                    "enum": ["norm1000", "pixel"],
+                    "description": "Coordinate space: 'norm1000' (default 0-1000 grid) or exact physical 'pixel'.",
+                },
             },
             "required": ["action"],
         },
-        handler=mouse_action,
+        handler=_llm_mouse_action,
+    )
+
+    registry.register(
+        name="click_screen_text",
+        description=(
+            "Locate ANY visible on-screen text (quiz options, buttons, links, labels) at full resolution via "
+            "Windows 11 WinRT OCR and click its exact center cleanly. ALWAYS prefer this over guessing coordinates."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "description": "Exact or partial visible text to find and click on screen.",
+                },
+                "occurrence": {
+                    "type": "integer",
+                    "description": "1-based match index when the same text appears multiple times (default: 1).",
+                },
+                "button": {
+                    "type": "string",
+                    "enum": ["left", "right", "middle"],
+                    "description": "Mouse button to click (default: 'left').",
+                },
+            },
+            "required": ["text"],
+        },
+        handler=click_screen_text,
+    )
+
+    registry.register(
+        name="click_ui_element",
+        description=(
+            "Locate an accessibility UI control or icon button (e.g. 'Close', 'Minimize', 'Maximize', "
+            "'New Tab', 'Back', 'Send') via Windows 11 UIAutomation and click its exact BoundingRectangle center."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Control name or label (e.g. 'Close', 'Maximize', 'Submit').",
+                },
+                "window_title": {
+                    "type": "string",
+                    "description": "Optional window title substring to scope search (e.g. 'PowerShell', 'Brave').",
+                },
+            },
+            "required": ["name"],
+        },
+        handler=click_ui_element,
     )
 
     return registry

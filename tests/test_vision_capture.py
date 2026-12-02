@@ -190,16 +190,31 @@ def test_agent_vision_capture_end_to_end_and_skips_fast_path() -> None:
 
 def test_vision_resolution_presets_screen_hd_and_action_tools(monkeypatch) -> None:
     cfg = Settings(_env_file=None)
-    assert cfg.VISION_MAX_WIDTH == 960
+    assert cfg.VISION_MAX_WIDTH == 1280
+    assert cfg.VISION_MAX_HEIGHT == 720
     assert cfg.VISION_HD_MAX_WIDTH == 1280
     assert cfg.VISION_WEBCAM_MAX_WIDTH == 640
     assert cfg.VISION_JPEG_QUALITY == 82
 
-    recorded_widths: list[tuple[str, int]] = []
+    # Width override via Settings/.env is not capped back down by default 720 height
+    wide_cfg = Settings(_env_file=None, VISION_MAX_WIDTH=1600)
+    assert wide_cfg.effective_vision_max_height() is None
+    custom_box = Settings(_env_file=None, VISION_MAX_WIDTH=1600, VISION_MAX_HEIGHT=900)
+    assert custom_box.effective_vision_max_height() == 900
 
-    def _fake_capture_by_mode(mode, *, max_width, quality, camera_index, webcam_max_width):
+    recorded_widths: list[tuple[str, int, int | None]] = []
+
+    def _fake_capture_by_mode(
+        mode,
+        *,
+        max_width,
+        max_height=None,
+        quality,
+        camera_index,
+        webcam_max_width,
+    ):
         eff = min(max_width, webcam_max_width) if mode == "webcam" else max_width
-        recorded_widths.append((mode, eff))
+        recorded_widths.append((mode, eff, max_height))
         return capture.CapturedImage(
             base64_jpeg="ZmFrZV9zY3JlZW4=",
             width=eff,
@@ -232,14 +247,41 @@ def test_vision_resolution_presets_screen_hd_and_action_tools(monkeypatch) -> No
 
     # 1. /screen-hd captures at 1280px and omits tool schemas for pure Q&A
     list(agent.run_turn("read tiny text on screen", vision_mode="screen_hd"))
-    assert ("screen", 1280) in recorded_widths
+    assert ("screen", 1280, None) in recorded_widths
     assert "tools" not in mock_client.chat.call_args_list[0].kwargs
 
-    # 2. Combined vision + action ("save the fix") retains full tool schemas
+    # 2. Combined vision + action defaults to 1280x720 and retains full tool schemas
     list(agent.run_turn("look at this error and save the fix to desktop/fix.txt", vision_mode="screen"))
-    assert ("screen", 960) in recorded_widths
+    assert ("screen", 1280, 720) in recorded_widths
     assert mock_client.chat.call_args_list[1].kwargs.get("tools")
 
     # 3. Webcam uses 640px preset
     agent._capture_for_mode("webcam")
-    assert ("webcam", 640) in recorded_widths
+    assert ("webcam", 640, None) in recorded_widths
+
+
+def test_default_capture_screen_is_1280x720_with_optional_click_grid(monkeypatch) -> None:
+    class _FakeMSS:
+        monitors = [
+            {"left": 0, "top": 0, "width": 1920, "height": 1080},
+            {"left": 0, "top": 0, "width": 1920, "height": 1080},
+        ]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def grab(self, region):
+            w, h = region["width"], region["height"]
+            return SimpleNamespace(size=(w, h), bgra=bytes([240, 240, 240, 255]) * (w * h))
+
+    monkeypatch.setattr(capture, "_create_mss", lambda: _FakeMSS())
+    default_cap = capture.capture_screen(monitor=1)
+    assert (default_cap.width, default_cap.height) == (1280, 720)
+
+    grid_cap = capture.capture_by_mode("screen", click_grid=True)
+    assert (grid_cap.width, grid_cap.height) == (1280, 720)
+    grid_pil = Image.open(io.BytesIO(base64.b64decode(grid_cap.base64_jpeg)))
+    assert grid_pil.getpixel((128, 360)) != (240, 240, 240)

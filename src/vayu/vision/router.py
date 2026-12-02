@@ -75,9 +75,27 @@ _SCREEN_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
 )
 
+_CLICK_GRID_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:click|tap|press|mcq|option|cross\s+icon|close\s+button|close\s+icon|not\s+clicked|"
+        r"click\s+again|submit\s+button|check\s*box|radio\s+button)\b",
+        re.IGNORECASE,
+    ),
+)
+
 
 class VisionRouter:
-    """Lightweight deterministic detector for screen, active-window, and webcam vision intents."""
+    """Lightweight deterministic detector for screen, active-window, webcam, and click-grid intents."""
+
+    def needs_click_grid(self, user_text: str) -> bool:
+        """Return True when the prompt aims to click/tap an on-screen visual target."""
+        cleaned = " ".join(user_text.strip().split())
+        if not cleaned:
+            return False
+        for neg in _NEGATIVE_PATTERNS:
+            if neg.search(cleaned):
+                return False
+        return any(pat.search(cleaned) for pat in _CLICK_GRID_PATTERNS)
 
     def detect(self, user_text: str) -> VisionSource | None:
         """Return `'screen'`, `'window'`, `'webcam'`, or `None` if no visual capture is needed."""
@@ -98,6 +116,10 @@ class VisionRouter:
                 return "window"
 
         for pat in _SCREEN_PATTERNS:
+            if pat.search(cleaned):
+                return "screen"
+
+        for pat in _CLICK_GRID_PATTERNS:
             if pat.search(cleaned):
                 return "screen"
 

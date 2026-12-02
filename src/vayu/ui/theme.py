@@ -103,6 +103,14 @@ def build_hud_stylesheet() -> str:
         background-color: rgba(56, 189, 248, 36);
         border: 1px solid {ACCENT_CYAN};
     }}
+    QPushButton#VayuIconButton[cursor_mode="virtual"] {{
+        background-color: rgba(56, 189, 248, 36);
+        border: 1px solid {ACCENT_CYAN};
+    }}
+    QPushButton#VayuIconButton[cursor_mode="real"] {{
+        background-color: rgba(245, 158, 11, 38);
+        border: 1px solid {STATUS_AMBER};
+    }}
     QPushButton#VayuIconButton[speaking="true"] {{
         background-color: rgba(244, 63, 94, 42);
         border: 1px solid {STATUS_ROSE};
@@ -244,10 +252,13 @@ def build_hud_stylesheet() -> str:
         font-size: 11px;
         padding: 2px 7px;
     }}
+    QWidget#VayuHintStrip {{
+        background-color: transparent;
+    }}
     QLabel#VayuInlineHint {{
         color: {TEXT_SECONDARY};
-        font-size: 11.5px;
-        padding: 1px 4px;
+        font-size: 11px;
+        padding: 0px 2px;
     }}
     QFrame#VayuShortcutsCard {{
         background-color: {BG_ELEVATED};

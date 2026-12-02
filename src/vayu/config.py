@@ -187,11 +187,16 @@ class Settings(BaseSettings):
         description="Default navigation timeout in milliseconds for Playwright.",
     )
 
-    # Phase 5 / Phase 6: Multimodal Vision presets
+    # Phase 5 / Phase 9.2: Multimodal Vision presets
     VISION_MAX_WIDTH: int = Field(
-        default=960,
+        default=1280,
         ge=320,
-        description="Default pixel width for fast screen/window captures sent to qwen3.5:4b.",
+        description="Default pixel width ceiling for screen/window captures sent to qwen3.5:4b.",
+    )
+    VISION_MAX_HEIGHT: int = Field(
+        default=720,
+        ge=180,
+        description="Default pixel height ceiling for standard 1280x720 screen/window captures.",
     )
     VISION_HD_MAX_WIDTH: int = Field(
         default=1280,
@@ -214,6 +219,14 @@ class Settings(BaseSettings):
         ge=0,
         description="Default OpenCV webcam index.",
     )
+
+    def effective_vision_max_height(self) -> int | None:
+        """Return height ceiling when enabled and compatible with any width override."""
+        if self.VISION_MAX_HEIGHT <= 0:
+            return None
+        if "VISION_MAX_HEIGHT" in self.model_fields_set or self.VISION_MAX_WIDTH <= 1280:
+            return int(self.VISION_MAX_HEIGHT)
+        return None
 
     # Phase 6: Zero-VRAM Persistent SQLite FTS5 Memory settings
     MEMORY_ENABLED: bool = Field(

@@ -197,6 +197,29 @@ def register_own_hwnd(hwnd: int) -> None:
             _OWN_VAYU_HWNDS.add(int(hwnd))
 
 
+def get_own_vayu_hwnds() -> set[int]:
+    """Return a snapshot copy of registered Vayu HWNDs."""
+    with _EXTERNAL_WIN_LOCK:
+        return set(_OWN_VAYU_HWNDS)
+
+
+def is_own_vayu_hwnd(hwnd: int) -> bool:
+    """Return True if `hwnd` belongs to Vayu (registered HWND or current PID)."""
+    clean = int(hwnd or 0)
+    if clean <= 0:
+        return False
+    with _EXTERNAL_WIN_LOCK:
+        if clean in _OWN_VAYU_HWNDS:
+            return True
+    u32 = _get_user32()
+    if u32 is not None and u32.IsWindow(wintypes.HWND(clean)):
+        pid = wintypes.DWORD(0)
+        u32.GetWindowThreadProcessId(wintypes.HWND(clean), ctypes.byref(pid))
+        if pid.value and int(pid.value) == os.getpid():
+            return True
+    return False
+
+
 def clear_last_external_window() -> None:
     """Reset the tracked external foreground window (primarily for isolated tests)."""
     global _LAST_EXTERNAL_WINDOW

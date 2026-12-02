@@ -21,6 +21,7 @@ from PySide6.QtGui import (
     QCloseEvent,
     QColor,
     QCursor,
+    QFontMetrics,
     QGuiApplication,
     QHideEvent,
     QKeyEvent,
@@ -238,10 +239,10 @@ class _SuppressNativeTooltipFilter(QObject):
             elif ev_type == QEvent.Type.Enter and isinstance(watched, QWidget):
                 hint = watched.property("vayu_hint")
                 if isinstance(hint, str) and hint:
-                    hud._show_inline_hint(hint)
+                    hud._show_inline_hint(hint, source=watched)
             elif ev_type == QEvent.Type.Leave and isinstance(watched, QWidget):
                 if watched.property("vayu_hint"):
-                    hud._clear_inline_hint()
+                    hud._clear_inline_hint(source=watched)
             return False
         except RuntimeError:
             return False
@@ -288,6 +289,8 @@ class VayuHUD(QWidget):
         self._is_shortcuts_open = False
         self._compact_geometry: QRect | None = None
         self._click_banner_active = False
+        self._active_inline_hint = ""
+        self._hovered_hint_ref: weakref.ref[QWidget] | None = None
         self._shortcut_dots: list[tuple[tuple[str, ...], QLabel]] = []
         self._hotkey_diagnostics: dict[str, dict[str, str]] = {
             "registered": {},
@@ -333,16 +336,16 @@ class VayuHUD(QWidget):
         outer.addWidget(self._container)
 
         main_layout = QVBoxLayout(self._container)
-        main_layout.setContentsMargins(14, 8, 12, 8)
-        main_layout.setSpacing(5)
+        main_layout.setContentsMargins(14, 6, 12, 6)
+        main_layout.setSpacing(4)
         self._main_layout = main_layout
 
         # --- Compact Top Bar ---
         top_bar = QHBoxLayout()
-        top_bar.setContentsMargins(0, 2, 0, 2)
-        top_bar.setSpacing(8)
+        top_bar.setContentsMargins(0, 1, 0, 1)
+        top_bar.setSpacing(6)
 
-        self._orb = VayuStateOrb(self._container, size=32)
+        self._orb = VayuStateOrb(self._container, size=30)
         top_bar.addWidget(self._orb)
 
         ptt_hint = format_hotkey_label(self.controller.settings.HUD_PTT_HOTKEY)
@@ -379,6 +382,14 @@ class VayuHUD(QWidget):
         )
         self._screen_btn.clicked.connect(self._on_screen_btn_clicked)
         top_bar.addWidget(self._screen_btn)
+
+        self._cursor_btn = self._make_icon_btn(
+            "cursor",
+            "Cursor: Vayu (Virtual Stealth) · Click to switch to Real",
+            theme.ACCENT_CYAN,
+        )
+        self._cursor_btn.clicked.connect(self.controller.toggle_cursor_mode)
+        top_bar.addWidget(self._cursor_btn)
 
         self._deep_btn = self._make_icon_btn(
             "brain",
@@ -500,19 +511,39 @@ class VayuHUD(QWidget):
         self._confirm_card.hide()
         main_layout.addWidget(self._confirm_card)
 
-        # --- 1-Line Bottom Telemetry Strip & Zero-Jump Inline Hover Hint Bar ---
+        # --- Dedicated Non-Overlapping 18px Inline Hover Hint Row (0px layout jump) ---
+        self._hint_strip = QWidget(self._container)
+        self._hint_strip.setObjectName("VayuHintStrip")
+        self._hint_strip.setFixedHeight(18)
+        self._hint_strip.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        h_layout = QHBoxLayout(self._hint_strip)
+        h_layout.setContentsMargins(2, 0, 2, 0)
+        h_layout.setSpacing(6)
+
+        self._hint_dot = QLabel("●", self._hint_strip)
+        self._hint_dot.setStyleSheet(f"color: {theme.ACCENT_CYAN}; font-size: 8px;")
+        self._hint_dot.setFixedWidth(10)
+        self._hint_dot.setVisible(False)
+
+        self._hint_label = QLabel("", self._hint_strip)
+        self._hint_label.setObjectName("VayuInlineHint")
+        self._hint_label.setWordWrap(False)
+        self._hint_label.setMinimumWidth(0)
+        self._hint_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._inline_hint_label = self._hint_label
+
+        h_layout.addWidget(self._hint_dot)
+        h_layout.addWidget(self._hint_label, 1)
+        main_layout.addWidget(self._hint_strip)
+
+        # --- 1-Line Bottom Telemetry Strip (never covered on hover) ---
         self._footer_widget = QWidget(self._container)
         self._footer_widget.setFixedHeight(22)
         footer_outer = QHBoxLayout(self._footer_widget)
         footer_outer.setContentsMargins(0, 0, 0, 0)
         footer_outer.setSpacing(6)
 
-        footer_stage = QWidget(self._footer_widget)
-        stage_grid = QGridLayout(footer_stage)
-        stage_grid.setContentsMargins(0, 0, 0, 0)
-        stage_grid.setSpacing(0)
-
-        self._telemetry_page = QWidget(footer_stage)
+        self._telemetry_page = QWidget(self._footer_widget)
         f_layout = QHBoxLayout(self._telemetry_page)
         f_layout.setContentsMargins(0, 0, 0, 0)
         f_layout.setSpacing(6)
@@ -556,7 +587,7 @@ class VayuHUD(QWidget):
         self._cursor_pill.setObjectName("VayuCursorPill")
         self._cursor_pill.setCursor(Qt.CursorShape.PointingHandCursor)
         self._cursor_pill.clicked.connect(self.controller.toggle_cursor_mode)
-        self._sync_cursor_pill(self.controller.cursor_mode)
+        self._sync_cursor_mode_ui(self.controller.cursor_mode)
 
         f_layout.addWidget(self._model_pill)
         f_layout.addWidget(self._gpu_pill)
@@ -567,24 +598,7 @@ class VayuHUD(QWidget):
         f_layout.addWidget(self._passthrough_pill)
         f_layout.addStretch(1)
 
-        self._hint_page = QWidget(footer_stage)
-        self._hint_page.setObjectName("VayuHintPage")
-        self._hint_page.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self._hint_page.setStyleSheet(f"background-color: {theme.BG_PRIMARY};")
-        h_layout = QHBoxLayout(self._hint_page)
-        h_layout.setContentsMargins(0, 0, 0, 0)
-        h_layout.setSpacing(6)
-        hint_dot = QLabel("●", self._hint_page)
-        hint_dot.setStyleSheet(f"color: {theme.ACCENT_CYAN}; font-size: 9px;")
-        self._inline_hint_label = QLabel("", self._hint_page)
-        self._inline_hint_label.setObjectName("VayuInlineHint")
-        h_layout.addWidget(hint_dot)
-        h_layout.addWidget(self._inline_hint_label, 1)
-        self._hint_page.hide()
-
-        stage_grid.addWidget(self._telemetry_page, 0, 0)
-        stage_grid.addWidget(self._hint_page, 0, 0)
-        footer_outer.addWidget(footer_stage, 1)
+        footer_outer.addWidget(self._telemetry_page, 1)
 
         self._clear_btn = QPushButton("Clear", self._footer_widget)
         self._clear_btn.setObjectName("VayuClearBtn")
@@ -617,7 +631,7 @@ class VayuHUD(QWidget):
 
     @property
     def is_inline_hint_visible(self) -> bool:
-        return not self._hint_page.isHidden()
+        return bool(self._active_inline_hint)
 
     @property
     def turns(self) -> list[_TurnDisplayWidget]:
@@ -626,14 +640,38 @@ class VayuHUD(QWidget):
     def _set_inline_hint_prop(self, widget: QWidget, hint: str) -> None:
         widget.setProperty("vayu_hint", hint)
 
-    def _show_inline_hint(self, hint: str) -> None:
-        self._inline_hint_label.setText(hint)
-        self._hint_page.show()
-        self._hint_page.raise_()
+    def _render_hint_text(self, hint: str) -> str:
+        avail_w = self._hint_label.width()
+        if avail_w <= 40:
+            avail_w = max(240, theme.HUD_WIDTH - 48)
+        metrics = QFontMetrics(self._hint_label.font())
+        return metrics.elidedText(hint, Qt.TextElideMode.ElideRight, avail_w)
 
-    def _clear_inline_hint(self) -> None:
-        self._inline_hint_label.setText("")
-        self._hint_page.hide()
+    def _show_inline_hint(self, hint: str, source: QWidget | None = None) -> None:
+        self._active_inline_hint = str(hint or "")
+        self._hovered_hint_ref = weakref.ref(source) if source is not None else None
+        if not self._active_inline_hint:
+            self._hint_dot.setVisible(False)
+            self._hint_label.setText("")
+            return
+        is_real_cursor_src = (
+            source in (getattr(self, "_cursor_btn", None), getattr(self, "_cursor_pill", None))
+            and str(getattr(self.controller, "cursor_mode", "virtual")).strip().lower() == "real"
+        )
+        dot_color = theme.STATUS_AMBER if is_real_cursor_src else theme.ACCENT_CYAN
+        self._hint_dot.setStyleSheet(f"color: {dot_color}; font-size: 8px;")
+        self._hint_dot.setVisible(True)
+        self._hint_label.setText(self._render_hint_text(self._active_inline_hint))
+
+    def _clear_inline_hint(self, source: QWidget | None = None) -> None:
+        if source is not None and self._hovered_hint_ref is not None:
+            cur = self._hovered_hint_ref()
+            if cur is not None and cur is not source:
+                return
+        self._active_inline_hint = ""
+        self._hovered_hint_ref = None
+        self._hint_dot.setVisible(False)
+        self._hint_label.setText("")
 
     def _install_filter_on_tree(self, root: QWidget) -> None:
         flt = getattr(self, "_tooltip_filter", None)
@@ -812,25 +850,50 @@ class VayuHUD(QWidget):
         self.controller.cursor_overlay_event.connect(self._on_cursor_overlay_event)
         self.controller.error_occurred.connect(self._on_error)
 
-    def _sync_cursor_pill(self, mode: str) -> None:
+    def _sync_cursor_mode_ui(self, mode: str) -> None:
         is_virtual = str(mode).strip().lower() != "real"
-        label = "Cursor: Vayu" if is_virtual else "Cursor: Real"
         color = theme.ACCENT_CYAN if is_virtual else theme.STATUS_AMBER
-        hint = (
+        border_hover = theme.ACCENT_CYAN if is_virtual else theme.STATUS_AMBER
+
+        if hasattr(self, "_cursor_btn"):
+            btn_hint = (
+                "Cursor: Vayu (Virtual Stealth) · Click to switch to Real"
+                if is_virtual
+                else "Cursor: Real (Controls Hardware Mouse) · Click to switch to Vayu"
+            )
+            self._cursor_btn.setProperty("cursor_mode", "virtual" if is_virtual else "real")
+            self._cursor_btn.setIcon(render_vector_icon("cursor", color=color, size=17))
+            self._set_inline_hint_prop(self._cursor_btn, btn_hint)
+            self._cursor_btn.style().unpolish(self._cursor_btn)
+            self._cursor_btn.style().polish(self._cursor_btn)
+
+        label = "Cursor: Vayu" if is_virtual else "Cursor: Real"
+        pill_hint = (
             "Stealth Virtual Cursor · Click to switch Virtual / Real"
             if is_virtual
             else "Real Hardware Cursor · Click to switch to Vayu Virtual Cursor"
         )
         self._cursor_pill.setText(label)
         self._cursor_pill.setStyleSheet(
-            f"background-color: {theme.BG_ELEVATED}; color: {color}; "
+            f"QPushButton#VayuCursorPill {{ background-color: {theme.BG_ELEVATED}; color: {color}; "
             f"border: 1px solid {theme.BORDER_SUBTLE}; border-radius: 6px; "
-            f"font-size: 11px; padding: 2px 7px;"
+            f"font-size: 11px; padding: 2px 7px; }}"
+            f"QPushButton#VayuCursorPill:hover {{ background-color: {theme.BG_HOVER}; "
+            f"border: 1px solid {border_hover}; }}"
         )
-        self._set_inline_hint_prop(self._cursor_pill, hint)
+        self._set_inline_hint_prop(self._cursor_pill, pill_hint)
+
+        hovered = self._hovered_hint_ref() if self._hovered_hint_ref is not None else None
+        if hovered in (getattr(self, "_cursor_btn", None), self._cursor_pill):
+            refreshed = str(hovered.property("vayu_hint") or "")
+            if refreshed:
+                self._show_inline_hint(refreshed, source=hovered)
+
+    def _sync_cursor_pill(self, mode: str) -> None:
+        self._sync_cursor_mode_ui(mode)
 
     def _on_cursor_mode_changed(self, mode: str) -> None:
-        self._sync_cursor_pill(mode)
+        self._sync_cursor_mode_ui(mode)
 
     def _on_cursor_overlay_event(self, kind: str, x: int, y: int, visible: bool) -> None:
         if not visible or kind == "hide":
@@ -880,7 +943,7 @@ class VayuHUD(QWidget):
             return QPoint(pos)
         avail = screen.availableGeometry()
         w = max(self.width(), theme.HUD_WIDTH)
-        h = max(self.height(), 78)
+        h = max(self.height(), 94)
         if keep_fully_inside:
             min_x = avail.x()
             max_x = avail.x() + max(0, avail.width() - w)
@@ -900,7 +963,7 @@ class VayuHUD(QWidget):
             return self.pos()
         avail = screen.availableGeometry()
         w = max(self.width(), theme.HUD_WIDTH)
-        h = max(self.height(), 78)
+        h = max(self.height(), 94)
         pos_mode = (
             mode
             if mode is not None
@@ -1050,6 +1113,7 @@ class VayuHUD(QWidget):
         if self._is_fullscreen:
             self._body_divider.show()
             self._scroll.show()
+            self._hint_strip.show()
             self._footer_widget.show()
             return
 
@@ -1057,11 +1121,12 @@ class VayuHUD(QWidget):
         shortcuts_h = (
             (self._shortcuts_card.sizeHint().height() + 6) if self._is_shortcuts_open else 0
         )
+        self._hint_strip.show()
         self._footer_widget.show()
         if not expanded:
             self._body_divider.hide()
             self._scroll.hide()
-            self.setFixedHeight(78 + click_h + shortcuts_h)
+            self.setFixedHeight(94 + click_h + shortcuts_h)
             return
 
         self._body_divider.show()
@@ -1074,9 +1139,9 @@ class VayuHUD(QWidget):
             if not self._confirm_card.isHidden()
             else 0
         )
-        chrome_h = 112
+        chrome_h = 128
         target_h = max(
-            210 + click_h + shortcuts_h,
+            224 + click_h + shortcuts_h,
             min(
                 theme.HUD_MAX_HEIGHT + shortcuts_h,
                 chrome_h + confirm_h + content_h + click_h + shortcuts_h + 16,
@@ -1104,6 +1169,7 @@ class VayuHUD(QWidget):
             self._container.style().polish(self._container)
             self._body_divider.show()
             self._scroll.show()
+            self._hint_strip.show()
             self._footer_widget.show()
             self._fullscreen_btn.setIcon(
                 render_vector_icon("restore", color=theme.TEXT_SECONDARY, size=17)
@@ -1117,7 +1183,7 @@ class VayuHUD(QWidget):
         self._container.setProperty("fullscreen", "false")
         self._container.style().unpolish(self._container)
         self._container.style().polish(self._container)
-        self._main_layout.setContentsMargins(14, 8, 12, 8)
+        self._main_layout.setContentsMargins(14, 6, 12, 6)
         self.setMinimumSize(0, 0)
         self.setMaximumSize(16777215, 16777215)
         self.setFixedWidth(theme.HUD_WIDTH)

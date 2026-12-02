@@ -76,6 +76,20 @@ def render_vector_pixmap(
             y2 = s * (0.5 + hf / 2.0)
             painter.drawLine(QPointF(s * xf, y1), QPointF(s * xf, y2))
 
+    elif name == "cursor":
+        # Crisp monochrome vector pointer arrow (zero emoji)
+        path = QPainterPath()
+        path.moveTo(QPointF(s * 0.24, s * 0.16))
+        path.lineTo(QPointF(s * 0.24, s * 0.76))
+        path.lineTo(QPointF(s * 0.41, s * 0.60))
+        path.lineTo(QPointF(s * 0.54, s * 0.85))
+        path.lineTo(QPointF(s * 0.65, s * 0.80))
+        path.lineTo(QPointF(s * 0.52, s * 0.55))
+        path.lineTo(QPointF(s * 0.76, s * 0.55))
+        path.closeSubpath()
+        painter.setBrush(QColor(c.red(), c.green(), c.blue(), 42))
+        painter.drawPath(path)
+
     elif name == "screen":
         painter.drawRoundedRect(QRectF(s * 0.14, s * 0.20, s * 0.72, s * 0.48), 2.5, 2.5)
         painter.drawLine(QPointF(s * 0.50, s * 0.68), QPointF(s * 0.50, s * 0.82))

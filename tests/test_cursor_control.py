@@ -199,3 +199,72 @@ def test_cursor_tools_registered_side_effect_and_fast_path() -> None:
     for p in ("control my cursor", "real cursor mode"):
         m = router.match(p)
         assert m is not None and m.tool_name == "set_cursor_mode" and m.arguments == {"mode": "real"}
+
+
+def test_norm1000_virtualdesk_sendinput_dwell_and_target_diagnostics() -> None:
+    from vayu.tools.cursor_control import (
+        _MOUSEEVENTF_ABSOLUTE,
+        _MOUSEEVENTF_LEFTDOWN,
+        _MOUSEEVENTF_LEFTUP,
+        _MOUSEEVENTF_MOVE,
+        _MOUSEEVENTF_VIRTUALDESK,
+        _default_send_mouse_input,
+        _send_absolute_move,
+        norm1000_to_pixel,
+        pixel_to_norm1000,
+    )
+
+    # 1. Single monitor & negative-left multi-monitor norm1000 <-> pixel conversions
+    assert norm1000_to_pixel(0, 0, (0, 0, 1920, 1080)) == (0, 0)
+    assert norm1000_to_pixel(500, 500, (0, 0, 1920, 1080)) == (960, 540)
+    assert norm1000_to_pixel(1000, 1000, (0, 0, 1920, 1080)) == (1919, 1079)
+    assert pixel_to_norm1000(960, 540, (0, 0, 1920, 1080)) == (500, 500)
+
+    # Multi-monitor with left=-1920, total width=3840
+    assert norm1000_to_pixel(0, 500, (-1920, 0, 3840, 1080)) == (-1920, 540)
+    assert norm1000_to_pixel(500, 500, (-1920, 0, 3840, 1080)) == (0, 540)
+    assert norm1000_to_pixel(1000, 1000, (-1920, 0, 3840, 1080)) == (1919, 1079)
+
+    # 2. SendInput uses MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK & >=40ms hold
+    sent_raw: list[tuple[int, int, int]] = []
+    dwell_sleeps: list[float] = []
+
+    class _FakeUser32:
+        def SendInput(self, count: int, arr: Any, _cb_size: int) -> int:
+            for i in range(count):
+                mi = arr[i].union.mi
+                sent_raw.append((int(mi.dwFlags), int(mi.dx), int(mi.dy)))
+            return count
+
+    u32 = _FakeUser32()
+    _send_absolute_move(u32, 0, 540, (-1920, 0, 3840, 1080))
+    assert sent_raw[-1][0] == (_MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE | _MOUSEEVENTF_VIRTUALDESK)
+    assert 32760 <= sent_raw[-1][1] <= 32780
+    assert 32760 <= sent_raw[-1][2] <= 32800
+
+    sent_raw.clear()
+    _default_send_mouse_input("click", user32=u32, sleep_fn=dwell_sleeps.append)
+    assert [f for f, _dx, _dy in sent_raw] == [_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP]
+    assert len(dwell_sleeps) == 1 and dwell_sleeps[0] >= 0.040
+
+    # 3. CursorController virtual click on norm1000 applies >=40ms pre-hover + >=60ms post-restore wait
+    sleeps: list[float] = []
+    hw_pos = [100, 100]
+    hw_moves: list[tuple[int, int]] = []
+    ctrl = CursorController(
+        Settings(CURSOR_MODE="virtual", CURSOR_GLIDE_MS=0),
+        get_cursor_pos_fn=lambda: (hw_pos[0], hw_pos[1]),
+        set_cursor_pos_fn=lambda x, y: (hw_moves.append((x, y)), hw_pos.__setitem__(0, x), hw_pos.__setitem__(1, y)) and True,
+        send_mouse_input_fn=lambda *_a, **_kw: None,
+        get_virtual_bounds_fn=lambda: (0, 0, 1920, 1080),
+        sleep_fn=sleeps.append,
+        prepare_target_fn=lambda _px, _py: ("Global and Indian General Knowledge Quiz - Brave", None),
+    )
+
+    msg = ctrl.mouse_action("click", x=166, y=515, coord_space="norm1000")
+    assert "(319, 556)" in msg or "(318, 556)" in msg
+    assert "[norm (166, 515)]" in msg
+    assert "Global and Indian General Knowledge Quiz - Brave" in msg
+    assert any(s >= 0.040 for s in sleeps)
+    assert any(s >= 0.060 for s in sleeps)
+    assert (hw_pos[0], hw_pos[1]) == (100, 100)  # restored cleanly after >=60ms dwell

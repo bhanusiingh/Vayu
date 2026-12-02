@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import time
@@ -26,6 +27,7 @@ VisionRequestMode = Literal["screen", "screen_hd", "window", "webcam"]
 
 _VISION_ACTION_CUE_RE = re.compile(
     r"\b(?:create|write|save|open|delete|remove|copy|clipboard|search|play|close|"
+    r"click|tap|press|select|choose|mcq|option|button|icon|checkbox|submit|"
     r"message|whatsapp|remember|forget|profile|banao|likho|kholo|hatao|yaad)\b",
     re.IGNORECASE,
 )
@@ -55,6 +57,8 @@ _SIDE_EFFECT_TOOLS = frozenset(
         "toggle_mobile_hotspot",
         "system_toggle",
         "mouse_action",
+        "click_screen_text",
+        "click_ui_element",
     }
 )
 _DUPLICATE_SKIP_MSG = (
@@ -145,25 +149,44 @@ class VayuAgent:
             )
         return "\n\n".join(parts) if parts else None
 
-    def _capture_for_mode(self, mode: VisionRequestMode) -> CapturedImage:
+    def _capture_for_mode(
+        self,
+        mode: VisionRequestMode,
+        *,
+        click_grid: bool = False,
+    ) -> CapturedImage:
         if self._capture_fn is not None:
             base_mode: VisionSource = "screen" if mode == "screen_hd" else mode
             return self._capture_fn(base_mode)
         settings = self.brain.settings
+        eff_max_width = max(settings.VISION_MAX_WIDTH, 1280) if click_grid else settings.VISION_MAX_WIDTH
+        try:
+            params = inspect.signature(capture_by_mode).parameters
+        except (TypeError, ValueError):
+            params = {}
+        accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        extra_kw: dict[str, Any] = {}
+        if click_grid and (accepts_kw or "click_grid" in params):
+            extra_kw["click_grid"] = True
+        max_h = settings.effective_vision_max_height() if hasattr(settings, "effective_vision_max_height") else None
+        if max_h is not None and mode not in ("screen_hd", "webcam") and (accepts_kw or "max_height" in params):
+            extra_kw["max_height"] = max_h
         if mode == "screen_hd":
             return capture_by_mode(
                 "screen",
-                max_width=settings.VISION_HD_MAX_WIDTH,
+                max_width=max(settings.VISION_HD_MAX_WIDTH, 1280) if click_grid else settings.VISION_HD_MAX_WIDTH,
                 quality=settings.VISION_JPEG_QUALITY,
                 camera_index=settings.VISION_WEBCAM_INDEX,
                 webcam_max_width=settings.VISION_WEBCAM_MAX_WIDTH,
+                **extra_kw,
             )
         return capture_by_mode(
             mode,
-            max_width=settings.VISION_MAX_WIDTH,
+            max_width=eff_max_width,
             quality=settings.VISION_JPEG_QUALITY,
             camera_index=settings.VISION_WEBCAM_INDEX,
             webcam_max_width=settings.VISION_WEBCAM_MAX_WIDTH,
+            **extra_kw,
         )
 
     def run_turn(
@@ -184,8 +207,12 @@ class VayuAgent:
         if images is None:
             detected_mode: VisionRequestMode | None = vision_mode or self.vision_router.detect(user_text)
             if detected_mode is not None:
+                use_click_grid = (
+                    detected_mode in ("screen", "screen_hd", "window")
+                    and self.vision_router.needs_click_grid(user_text)
+                )
                 try:
-                    captured = self._capture_for_mode(detected_mode)
+                    captured = self._capture_for_mode(detected_mode, click_grid=use_click_grid)
                 except Exception as exc:
                     msg = f"Visual capture unavailable ({detected_mode}): {exc}"
                     yield AgentEvent(type="content", text=msg)
@@ -201,6 +228,14 @@ class VayuAgent:
                     f"[Visual context: {captured.source} capture "
                     f"({captured.width}x{captured.height}) of '{captured.label}']"
                 )
+                if use_click_grid:
+                    visual_note += (
+                        "\nCoordinate grid overlay is normalized 0-1000 (x=0 left to 1000 right, "
+                        "y=0 top to 1000 bottom). Prefer click_screen_text(text=...) for any visible "
+                        "text/MCQ option and click_ui_element(name=..., window_title=...) for window "
+                        "buttons like Close/Minimize. Only use mouse_action(x, y, coord_space='norm1000') "
+                        "for unlabeled graphics."
+                    )
                 yield AgentEvent(
                     type="vision_capture",
                     text=(

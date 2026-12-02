@@ -316,7 +316,7 @@ class _Phase75FakeAgent:
         if self._emit_vision or vision_mode in ("screen", "screen_hd"):
             yield AgentEvent(
                 type="vision_capture",
-                text="Captured screen 960x540",
+                text="Captured screen 1280x720",
                 vision_source="screen",
             )
         yield AgentEvent(type="content", text="Silent reply OK.")
@@ -1232,6 +1232,118 @@ def test_hud_phase9_cursor_mode_pill_and_panic_hide(
         assert hud._cursor_overlay.isVisible() is False
         assert hud.isVisible() is False
 
+        for w in hud.findChildren(QWidget):
+            assert w.toolTip() == ""
+    finally:
+        controller.shutdown()
+        hud.close()
+
+
+def test_hud_phase92_toolbar_cursor_toggle_and_non_overlapping_hint_row(
+    qt_app: Any,
+    tmp_path: Path,
+) -> None:
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QApplication, QWidget
+
+    from vayu.config import Settings
+    from vayu.ui.controller import VayuUIController
+    from vayu.ui.hud import VayuHUD
+
+    settings = Settings(
+        _env_file=None,
+        MEMORY_ENABLED=False,
+        MEMORY_DB_PATH=str(tmp_path / "mem_p92.db"),
+        HUD_ANIMATION_ENABLED=False,
+    )
+    controller = VayuUIController(
+        settings=settings,
+        agent=_Phase75FakeAgent(),  # type: ignore[arg-type]
+        stt=_Phase75FakeSTT(),  # type: ignore[arg-type]
+        tts=_Phase75FakeTTS(),  # type: ignore[arg-type]
+        check_vram_fn=lambda *_a: None,  # type: ignore[return-value]
+    )
+    hud = VayuHUD(controller)
+    hud.show_and_focus()
+    qt_app.processEvents()
+
+    try:
+        compact_h = hud.height()
+        assert compact_h < 100
+        assert hud._hint_strip.isVisible() is True
+        assert hud._hint_strip.height() == 18
+        assert hud._telemetry_page.isVisible() is True
+        assert hud._cursor_btn.isVisible() is True
+        assert hud._cursor_btn.toolTip() == ""
+        assert hud._cursor_btn.property("cursor_mode") == "virtual"
+        assert "Virtual Stealth" in str(hud._cursor_btn.property("vayu_hint") or "")
+        assert hud._cursor_pill.text() == "Cursor: Vayu"
+
+        # Dedicated 18px hint row sits strictly above the bottom telemetry strip (non-overlapping)
+        hint_in_container = hud._hint_strip.geometry()
+        footer_in_container = hud._footer_widget.geometry()
+        assert hint_in_container.bottom() < footer_in_container.top()
+        assert hint_in_container.intersects(footer_in_container) is False
+        assert hud._hint_label is hud._inline_hint_label
+
+        # Add one turn so Clear button is also visible and verify hover never hides or covers footer widgets
+        hud._on_user_submitted("hello")
+        qt_app.processEvents()
+        expanded_h = hud.height()
+        assert hud._clear_btn.isVisible() is True
+
+        # Hover top toolbar cursor toggle -> updates _hint_label, zero height jump, footer stays visible
+        QApplication.sendEvent(hud._cursor_btn, QEvent(QEvent.Type.Enter))
+        qt_app.processEvents()
+        assert hud.is_inline_hint_visible is True
+        assert "Cursor: Vayu" in hud._hint_label.text()
+        assert hud._telemetry_page.isVisible() is True
+        assert hud._cursor_pill.isVisible() is True
+        assert hud._clear_btn.isVisible() is True
+        assert hud.height() == expanded_h
+
+        # Clicking top toolbar cursor toggle flips virtual -> real and syncs both _cursor_btn & _cursor_pill
+        hud._cursor_btn.click()
+        qt_app.processEvents()
+        assert controller.cursor_mode == "real"
+        assert hud._cursor_btn.property("cursor_mode") == "real"
+        assert hud._cursor_pill.text() == "Cursor: Real"
+        assert "Real" in hud._hint_label.text()
+        QApplication.sendEvent(hud._cursor_btn, QEvent(QEvent.Type.Leave))
+        qt_app.processEvents()
+        assert hud.is_inline_hint_visible is False
+
+        # Hover bottom cursor pill -> pill & sibling footer controls stay visible, uncovered, & clickable
+        QApplication.sendEvent(hud._cursor_pill, QEvent(QEvent.Type.Enter))
+        qt_app.processEvents()
+        assert hud.is_inline_hint_visible is True
+        assert "Hardware Cursor" in hud._hint_label.text()
+        assert hud._telemetry_page.isVisible() is True
+        assert hud._cursor_pill.isVisible() is True
+        assert hud._stealth_pill.isVisible() is True
+        assert hud._clear_btn.isVisible() is True
+        assert hud.height() == expanded_h
+
+        # Clicking bottom pill directly while hovering toggles back to virtual
+        hud._cursor_pill.click()
+        qt_app.processEvents()
+        assert controller.cursor_mode == "virtual"
+        assert hud._cursor_btn.property("cursor_mode") == "virtual"
+        assert hud._cursor_pill.text() == "Cursor: Vayu"
+        QApplication.sendEvent(hud._cursor_pill, QEvent(QEvent.Type.Leave))
+        qt_app.processEvents()
+
+        # Hover Clear button -> updates _hint_label while keeping Clear & footer pills visible
+        QApplication.sendEvent(hud._clear_btn, QEvent(QEvent.Type.Enter))
+        qt_app.processEvents()
+        assert "Clear Conversation History" in hud._hint_label.text()
+        assert hud._clear_btn.isVisible() is True
+        assert hud._telemetry_page.isVisible() is True
+        QApplication.sendEvent(hud._clear_btn, QEvent(QEvent.Type.Leave))
+        qt_app.processEvents()
+
+        # Zero native QToolTip strings anywhere across all VayuHUD children
+        assert hud.toolTip() == ""
         for w in hud.findChildren(QWidget):
             assert w.toolTip() == ""
     finally:
