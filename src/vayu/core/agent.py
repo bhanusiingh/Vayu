@@ -14,6 +14,7 @@ from vayu.core.types import AgentEvent, Message, ToolExecutionResult, TurnMetric
 from vayu.memory.context import MemoryContextBuilder
 from vayu.tools.filesystem import precheck_delete_path
 from vayu.tools.registry import ToolRegistry
+from vayu.tools.safety import requires_tool_confirmation
 from vayu.vision.capture import CapturedImage, VisionSource, capture_by_mode
 from vayu.vision.router import VisionRouter
 
@@ -51,6 +52,9 @@ _SIDE_EFFECT_TOOLS = frozenset(
         "delete_path",
         "open_folder",
         "play_youtube_video",
+        "toggle_mobile_hotspot",
+        "system_toggle",
+        "mouse_action",
     }
 )
 _DUPLICATE_SKIP_MSG = (
@@ -212,7 +216,11 @@ class VayuAgent:
         if not images and think is not True:
             match = self.fast_path.match(user_text)
             if match is not None:
-                result = self.registry.execute(match.tool_name, match.arguments)
+                result = self._execute_with_confirmation(
+                    tool_name=match.tool_name,
+                    tool_args=match.arguments,
+                    confirm_callback=confirm_callback,
+                )
                 elapsed_ms = round((time.perf_counter() - turn_start) * 1000.0, 2)
                 reply_text = result.output if result.success else (result.error or result.output)
 
@@ -421,7 +429,9 @@ class VayuAgent:
                     error=reason,
                 )
 
-        if self.registry.requires_confirmation(tool_name):
+        if self.registry.requires_confirmation(tool_name) or requires_tool_confirmation(
+            tool_name, tool_args
+        ):
             allowed = confirm_callback(tool_name, tool_args) if confirm_callback is not None else False
             if not allowed:
                 return ToolExecutionResult(

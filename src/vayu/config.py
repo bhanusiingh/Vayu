@@ -318,10 +318,15 @@ class Settings(BaseSettings):
         description="Seconds to wait for user click before cancelling write_where_i_click.",
     )
 
-    # Phase 8.7: Floating HUD Spawn Position, Free Drag & Luminous Animations
+    # Phase 8.7 / 8.8: Floating HUD Spawn Position, Free Drag & Luminous Animations
     HUD_OPEN_POSITION: str = Field(
-        default="center",
-        description='Default HUD spawn alignment on active monitor: "center", "top_center", or "remember".',
+        default="top_center",
+        description='Default HUD spawn alignment on active monitor: "top_center", "center", or "remember".',
+    )
+    HUD_TOP_MARGIN_PX: int = Field(
+        default=10,
+        ge=0,
+        description='Top-edge pixel margin when HUD_OPEN_POSITION is "top_center".',
     )
     HUD_DRAGGABLE: bool = Field(
         default=True,
@@ -338,6 +343,24 @@ class Settings(BaseSettings):
     HUD_ANIMATION_WAVE_ENABLED: bool = Field(
         default=True,
         description="Enable the stealth-protected outer expanding wave pulse on HUD summon.",
+    )
+
+    # Phase 9: Dual-Mode Stealth Cursor Engine
+    CURSOR_MODE: str = Field(
+        default="virtual",
+        description='Default cursor automation mode: "virtual" (Vayu overlay + instant restore) or "real" (hardware pointer).',
+    )
+    CURSOR_GLIDE_MS: int = Field(
+        default=260,
+        ge=0,
+        le=2000,
+        description="Milliseconds for smooth cursor movement glides.",
+    )
+    CURSOR_HUMAN_OVERRIDE_PX: int = Field(
+        default=40,
+        ge=5,
+        le=500,
+        description="Mouse delta threshold in pixels that yields real cursor control back to the user.",
     )
 
 

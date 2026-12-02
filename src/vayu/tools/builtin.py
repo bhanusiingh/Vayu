@@ -31,6 +31,11 @@ from vayu.tools.filesystem import (
 )
 from vayu.tools.memory_tools import forget_fact, recall_memory, remember_fact
 from vayu.tools.registry import ToolRegistry
+from vayu.tools.cursor_control import (
+    configure_cursor_controller,
+    mouse_action,
+    set_cursor_mode,
+)
 from vayu.tools.system import (
     get_current_time,
     get_system_info,
@@ -38,6 +43,7 @@ from vayu.tools.system import (
     read_clipboard,
     write_clipboard,
 )
+from vayu.tools.system_toggles import system_toggle
 from vayu.tools.web_reader import fetch_webpage_text, web_search_snippets
 from vayu.vision.capture import save_screenshot
 
@@ -377,13 +383,17 @@ def build_default_registry(
 
     registry.register(
         name="open_app",
-        description="Launch an allowlisted Windows 11 application (notepad, calculator, vs code, terminal, powershell, explorer, task manager, settings, paint, brave, chrome, edge). Do NOT use this when opening a URL in a browser or selecting a specific browser profile — use open_in_browser instead.",
+        description=(
+            "Launch ANY installed Windows 11 desktop app, Start Menu shortcut, or Microsoft Store/UWP app "
+            "(e.g., WhatsApp, NitroSense, Spotify, Steam, Antigravity, VS Code, Calculator, Settings, Notepad, Explorer). "
+            "Do NOT use this when opening a URL in a browser or selecting a browser profile — use open_in_browser instead."
+        ),
         parameters={
             "type": "object",
             "properties": {
                 "app_name": {
                     "type": "string",
-                    "description": "Allowlisted application name.",
+                    "description": "Application name or common alias (e.g. 'WhatsApp', 'NitroSense', 'VS Code', 'Calculator').",
                 }
             },
             "required": ["app_name"],
@@ -426,6 +436,52 @@ def build_default_registry(
             "required": ["text"],
         },
         handler=write_clipboard,
+    )
+
+    registry.register(
+        name="system_toggle",
+        description=(
+            "Control 12 native Windows 11 quick system settings without opening PowerShell: "
+            "hotspot (real WinRT SSID/passphrase), wifi, bluetooth, night_light, brightness (0-100), "
+            "volume (0-100 / mute / unmute), mic_mute, dark_mode (dark / light), keep_awake, "
+            "desktop_icons (hide / show), pin_window (always on top), and power (lock / screen_off / sleep)."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "enum": [
+                        "hotspot",
+                        "wifi",
+                        "bluetooth",
+                        "night_light",
+                        "brightness",
+                        "volume",
+                        "mic_mute",
+                        "dark_mode",
+                        "keep_awake",
+                        "desktop_icons",
+                        "pin_window",
+                        "power",
+                    ],
+                    "description": "System setting target to inspect or control.",
+                },
+                "action": {
+                    "type": "string",
+                    "description": (
+                        "Action such as 'on', 'off', 'toggle', 'status', 'set', 'up', 'down', "
+                        "'mute', 'unmute', 'dark', 'light', 'hide', 'show', 'lock', 'screen_off', or 'sleep'."
+                    ),
+                },
+                "value": {
+                    "type": "integer",
+                    "description": "Numeric percentage (0-100) for brightness or volume 'set' actions.",
+                },
+            },
+            "required": ["target"],
+        },
+        handler=system_toggle,
     )
 
     def _take_screenshot(file_path: str = "", mode: str = "screen") -> str:
@@ -720,6 +776,61 @@ def build_default_registry(
             "required": ["url"],
         },
         handler=navigate_current_tab,
+    )
+
+    configure_cursor_controller(cfg)
+
+    registry.register(
+        name="set_cursor_mode",
+        description=(
+            "Switch desktop pointer automation mode between 'virtual' (Vayu glowing stealth cursor "
+            "with instant user cursor restore) and 'real' (direct hardware cursor control that yields to user movement)."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["virtual", "real"],
+                    "description": "Target cursor mode: 'virtual' or 'real'.",
+                }
+            },
+            "required": ["mode"],
+        },
+        handler=set_cursor_mode,
+    )
+
+    registry.register(
+        name="mouse_action",
+        description=(
+            "Move, click, double-click, right-click, drag, scroll, or read desktop cursor coordinates "
+            "using the active cursor mode ('virtual' stealth overlay or guarded 'real' hardware cursor)."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["move", "click", "double_click", "right_click", "drag", "scroll", "position"],
+                    "description": "Pointer action to perform.",
+                },
+                "x": {"type": "integer", "description": "Optional screen X coordinate."},
+                "y": {"type": "integer", "description": "Optional screen Y coordinate."},
+                "button": {
+                    "type": "string",
+                    "enum": ["left", "right", "middle"],
+                    "description": "Mouse button (default 'left').",
+                },
+                "dx": {"type": "integer", "description": "Optional horizontal offset or drag delta X."},
+                "dy": {"type": "integer", "description": "Optional vertical offset or drag delta Y."},
+                "scroll_amount": {
+                    "type": "integer",
+                    "description": "Wheel scroll ticks (positive up, negative down).",
+                },
+            },
+            "required": ["action"],
+        },
+        handler=mouse_action,
     )
 
     return registry

@@ -1051,13 +1051,15 @@ def test_hud_phase87_centered_spawn_free_drag_reset_and_remember(
         ctrl_rem.shutdown()
         hud_rem.close()
 
-    # 3. HUD_OPEN_POSITION="top_center" docks at top-center +28px
+    # 3. Default Settings() uses HUD_OPEN_POSITION="top_center" & HUD_TOP_MARGIN_PX=10
     top_settings = Settings(
         MEMORY_ENABLED=False,
         MEMORY_DB_PATH=str(tmp_path / "mem3.db"),
-        HUD_OPEN_POSITION="top_center",
-        HUD_ANIMATION_ENABLED=False,
+        HUD_ANIMATION_ENABLED=True,
+        HUD_ANIMATION_WAVE_ENABLED=True,
     )
+    assert top_settings.HUD_OPEN_POSITION == "top_center"
+    assert top_settings.HUD_TOP_MARGIN_PX == 10
     ctrl_top = VayuUIController(
         settings=top_settings,
         agent=_Phase75FakeAgent(),  # type: ignore[arg-type]
@@ -1068,9 +1070,17 @@ def test_hud_phase87_centered_spawn_free_drag_reset_and_remember(
     hud_top = VayuHUD(ctrl_top)
     try:
         hud_top.show_and_focus()
+        _pump_until(
+            qt_app,
+            lambda: hud_top._pos_anim.state() != QPropertyAnimation.State.Running,
+            timeout_sec=1.5,
+        )
         scr = hud_top._resolve_active_screen()
         assert scr is not None
-        assert hud_top.y() == scr.availableGeometry().y() + 28
+        avail_top = scr.availableGeometry()
+        assert hud_top.x() == avail_top.x() + (avail_top.width() - hud_top.width()) // 2
+        assert hud_top.y() == avail_top.y() + 10
+        assert hud_top._wave_overlay.y() >= avail_top.y()
         for w in hud_top.findChildren(QWidget):
             assert w.toolTip() == ""
     finally:
@@ -1159,3 +1169,71 @@ def test_hud_phase87_summon_animation_panic_hide_and_reduced_motion(
     finally:
         ctrl_rm.shutdown()
         hud_rm.close()
+
+
+def test_hud_phase9_cursor_mode_pill_and_panic_hide(
+    qt_app: Any,
+    tmp_path: Path,
+) -> None:
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QApplication, QWidget
+
+    from vayu.config import Settings
+    from vayu.ui.controller import VayuUIController
+    from vayu.ui.hud import VayuHUD
+
+    settings = Settings(
+        MEMORY_ENABLED=False,
+        MEMORY_DB_PATH=str(tmp_path / "mem_p9.db"),
+        HUD_ANIMATION_ENABLED=False,
+    )
+    assert settings.HUD_OPEN_POSITION == "top_center"
+    assert settings.HUD_TOP_MARGIN_PX == 10
+    assert settings.CURSOR_MODE == "virtual"
+
+    controller = VayuUIController(
+        settings=settings,
+        agent=_Phase75FakeAgent(),  # type: ignore[arg-type]
+        stt=_Phase75FakeSTT(),  # type: ignore[arg-type]
+        tts=_Phase75FakeTTS(),  # type: ignore[arg-type]
+        check_vram_fn=lambda *_a: None,  # type: ignore[return-value]
+    )
+    hud = VayuHUD(controller)
+    try:
+        hud.show_and_focus()
+        scr = hud._resolve_active_screen()
+        assert scr is not None
+        assert hud.y() == scr.availableGeometry().y() + 10
+
+        # Cursor mode footer pill starts as "Cursor: Vayu" and toggles cleanly via click
+        assert hud._cursor_pill.text() == "Cursor: Vayu"
+        assert hud._cursor_pill.toolTip() == ""
+        assert QApplication.sendEvent(hud._cursor_pill, QEvent(QEvent.Type.ToolTip)) is True
+        assert "Virtual" in str(hud._cursor_pill.property("vayu_hint") or "")
+
+        hud._cursor_pill.click()
+        qt_app.processEvents()
+        assert controller.cursor_mode == "real"
+        assert hud._cursor_pill.text() == "Cursor: Real"
+
+        hud._cursor_pill.click()
+        qt_app.processEvents()
+        assert controller.cursor_mode == "virtual"
+        assert hud._cursor_pill.text() == "Cursor: Vayu"
+
+        # Virtual cursor overlay shows cleanly and hides immediately on panic_hide()
+        controller._on_cursor_overlay_event("click", 320, 240, True)
+        qt_app.processEvents()
+        assert hud._cursor_overlay.isVisible() is True
+        assert hud._cursor_overlay.toolTip() == ""
+
+        hud.panic_hide()
+        qt_app.processEvents()
+        assert hud._cursor_overlay.isVisible() is False
+        assert hud.isVisible() is False
+
+        for w in hud.findChildren(QWidget):
+            assert w.toolTip() == ""
+    finally:
+        controller.shutdown()
+        hud.close()

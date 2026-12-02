@@ -51,6 +51,7 @@ from vayu.tools.desktop_control import (
 from vayu.ui import theme
 from vayu.ui.animations import RimGlowController, VayuWaveOverlay
 from vayu.ui.controller import VayuUIController
+from vayu.ui.cursor_overlay import VayuCursorOverlay
 from vayu.ui.hotkeys import format_hotkey_label
 from vayu.ui.icons import VayuStateOrb, render_vector_icon
 from vayu.ui.markdown_blocks import CodeBlockCard, markdown_prose_to_html, parse_response_blocks
@@ -311,6 +312,7 @@ class VayuHUD(QWidget):
 
         self._rim_glow = RimGlowController(self)
         self._wave_overlay = VayuWaveOverlay()
+        self._cursor_overlay = VayuCursorOverlay()
         self._opacity_anim = QPropertyAnimation(self, b"windowOpacity", self)
         self._opacity_anim.setDuration(220)
         self._opacity_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -550,11 +552,18 @@ class VayuHUD(QWidget):
         )
         self._passthrough_pill.hide()
 
+        self._cursor_pill = QPushButton("Cursor: Vayu", self._telemetry_page)
+        self._cursor_pill.setObjectName("VayuCursorPill")
+        self._cursor_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._cursor_pill.clicked.connect(self.controller.toggle_cursor_mode)
+        self._sync_cursor_pill(self.controller.cursor_mode)
+
         f_layout.addWidget(self._model_pill)
         f_layout.addWidget(self._gpu_pill)
         f_layout.addWidget(self._speed_pill)
         f_layout.addWidget(self._voice_pill)
         f_layout.addWidget(self._stealth_pill)
+        f_layout.addWidget(self._cursor_pill)
         f_layout.addWidget(self._passthrough_pill)
         f_layout.addStretch(1)
 
@@ -799,7 +808,37 @@ class VayuHUD(QWidget):
         self.controller.history_cleared.connect(self._on_history_cleared)
         self.controller.status_note.connect(self._on_status_note)
         self.controller.click_to_write_status.connect(self._on_click_to_write_status)
+        self.controller.cursor_mode_changed.connect(self._on_cursor_mode_changed)
+        self.controller.cursor_overlay_event.connect(self._on_cursor_overlay_event)
         self.controller.error_occurred.connect(self._on_error)
+
+    def _sync_cursor_pill(self, mode: str) -> None:
+        is_virtual = str(mode).strip().lower() != "real"
+        label = "Cursor: Vayu" if is_virtual else "Cursor: Real"
+        color = theme.ACCENT_CYAN if is_virtual else theme.STATUS_AMBER
+        hint = (
+            "Stealth Virtual Cursor · Click to switch Virtual / Real"
+            if is_virtual
+            else "Real Hardware Cursor · Click to switch to Vayu Virtual Cursor"
+        )
+        self._cursor_pill.setText(label)
+        self._cursor_pill.setStyleSheet(
+            f"background-color: {theme.BG_ELEVATED}; color: {color}; "
+            f"border: 1px solid {theme.BORDER_SUBTLE}; border-radius: 6px; "
+            f"font-size: 11px; padding: 2px 7px;"
+        )
+        self._set_inline_hint_prop(self._cursor_pill, hint)
+
+    def _on_cursor_mode_changed(self, mode: str) -> None:
+        self._sync_cursor_pill(mode)
+
+    def _on_cursor_overlay_event(self, kind: str, x: int, y: int, visible: bool) -> None:
+        if not visible or kind == "hide":
+            self._cursor_overlay.hide_immediately()
+        elif kind == "click":
+            self._cursor_overlay.trigger_click(x, y)
+        else:
+            self._cursor_overlay.show_at(x, y)
 
     def _set_pill_style(self, pill: QLabel, text: str, color: str) -> None:
         pill.setText(text)
@@ -867,8 +906,9 @@ class VayuHUD(QWidget):
             if mode is not None
             else str(getattr(self.controller.settings, "HUD_OPEN_POSITION", "center"))
         ).strip().lower()
+        top_margin = max(0, int(getattr(self.controller.settings, "HUD_TOP_MARGIN_PX", 10)))
         if pos_mode == "top_center":
-            return QPoint(avail.x() + max(0, (avail.width() - w) // 2), avail.y() + 28)
+            return QPoint(avail.x() + max(0, (avail.width() - w) // 2), avail.y() + top_margin)
         if pos_mode == "remember" and self._last_drag_pos is not None:
             return self._clamp_pos_to_screen(self._last_drag_pos, keep_fully_inside=False)
         return QPoint(
@@ -1227,10 +1267,12 @@ class VayuHUD(QWidget):
         return updated
 
     def panic_hide(self) -> None:
-        """Instant panic hide: abort animations, wave overlay, HUD window, and active voice/TTS."""
+        """Instant panic hide: abort animations, overlays, active cursor, HUD, and voice/TTS."""
         self._stop_summon_animations(restore_opacity=True)
         self._rim_glow.stop()
         self._wave_overlay.stop()
+        self._cursor_overlay.hide_immediately()
+        self.controller.abort_cursor()
         self.hide_to_tray()
         self.controller.abort_all_voice()
 
@@ -1526,6 +1568,9 @@ class VayuHUD(QWidget):
         if hasattr(self, "_wave_overlay"):
             self._wave_overlay.stop()
             self._wave_overlay.close()
+        if hasattr(self, "_cursor_overlay"):
+            self._cursor_overlay.hide_immediately()
+            self._cursor_overlay.close()
         app = QApplication.instance()
         if app is not None and hasattr(self, "_tooltip_filter"):
             app.removeEventFilter(self._tooltip_filter)

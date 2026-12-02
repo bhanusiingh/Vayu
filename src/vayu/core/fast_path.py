@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from vayu.tools.app_indexer import get_default_app_index
 from vayu.tools.browser import WEBSITE_SHORTHANDS
 from vayu.tools.system import APP_ALIASES
 
@@ -134,6 +135,103 @@ _TIME_RE = re.compile(
 _SYSINFO_RE = re.compile(
     r"^(?:battery(?:\s+status|\s+level|\s+percentage|\s+kitni\s+hai)?|check\s+battery|"
     r"system\s+stats|system\s+info|system\s+status|pc\s+stats|cpu\s+usage|ram\s+usage)$",
+    re.IGNORECASE,
+)
+
+_HOTSPOT_PREFIX = r"(?:(?:my|the|windows|mere\s+laptop\s+ka|mera|laptop\s+ka)\s+)?(?:mobile\s+)?hotspot"
+_HOTSPOT_ON_RE = re.compile(
+    rf"^(?:(?:turn\s+on|switch\s+on|enable|start|open|on\s+karo|chalu\s+karo|kholo)\s+{_HOTSPOT_PREFIX}|"
+    rf"turn\s+{_HOTSPOT_PREFIX}\s+on|"
+    rf"{_HOTSPOT_PREFIX}\s+(?:on|on\s+karo|on\s+kar\s+do|chalu|chalu\s+karo|chalu\s+kar\s+do|kholo|khol\s+do|enable|start))$",
+    re.IGNORECASE,
+)
+_HOTSPOT_OFF_RE = re.compile(
+    rf"^(?:(?:turn\s+off|switch\s+off|disable|stop|close|band\s+karo)\s+{_HOTSPOT_PREFIX}|"
+    rf"turn\s+{_HOTSPOT_PREFIX}\s+off|"
+    rf"{_HOTSPOT_PREFIX}\s+(?:off|off\s+karo|off\s+kar\s+do|band|band\s+karo|band\s+kar\s+do|disable|stop|close))$",
+    re.IGNORECASE,
+)
+_HOTSPOT_STATUS_RE = re.compile(
+    rf"^(?:(?:check|show|get|what(?:'s|\s+is)\s+(?:my|the)?)\s+{_HOTSPOT_PREFIX}(?:\s+(?:status|password|ssid|credentials|details))?|"
+    rf"{_HOTSPOT_PREFIX}\s+(?:status|password|ssid|credentials|details|ka\s+password(?:\s+kya\s+hai)?|password\s+batao|ssid\s+batao))$",
+    re.IGNORECASE,
+)
+
+_WIFI_RE = re.compile(
+    r"^(?:(turn\s+on|switch\s+on|enable|turn\s+off|switch\s+off|disable|toggle|check)\s+)?wi-?fi"
+    r"(?:\s+(on|off|toggle|status|on\s+karo|off\s+karo|chalu\s+karo|band\s+karo))?$",
+    re.IGNORECASE,
+)
+_BT_RE = re.compile(
+    r"^(?:(turn\s+on|switch\s+on|enable|turn\s+off|switch\s+off|disable|toggle|check)\s+)?(?:bluetooth|bt)"
+    r"(?:\s+(on|off|toggle|status|on\s+karo|off\s+karo|chalu\s+karo|band\s+karo))?$",
+    re.IGNORECASE,
+)
+_NIGHT_LIGHT_RE = re.compile(
+    r"^(?:(turn\s+on|switch\s+on|enable|turn\s+off|switch\s+off|disable|toggle|check)\s+)?(?:night|blue)\s*light"
+    r"(?:\s+(on|off|toggle|status|on\s+karo|off\s+karo|chalu\s+karo|band\s+karo))?$",
+    re.IGNORECASE,
+)
+_BRIGHTNESS_VAL_RE = re.compile(
+    r"^(?:set\s+)?(?:screen\s+|display\s+)?brightness(?:\s+to)?\s+(\d{1,3})\s*%?$",
+    re.IGNORECASE,
+)
+_BRIGHTNESS_STEP_RE = re.compile(
+    r"^(?:(increase|raise|turn\s+up|decrease|lower|dim|turn\s+down|check)\s+)?(?:screen\s+|display\s+)?brightness"
+    r"(?:\s+(up|down|status|badhao|kam\s+karo))?$",
+    re.IGNORECASE,
+)
+_VOLUME_VAL_RE = re.compile(
+    r"^(?:set\s+)?(?:master\s+)?(?:volume|audio|sound)(?:\s+to)?\s+(\d{1,3})\s*%?$",
+    re.IGNORECASE,
+)
+_VOLUME_CTRL_RE = re.compile(
+    r"^(?:(increase|raise|turn\s+up|decrease|lower|turn\s+down|mute|unmute|toggle|check)\s+)?(?:master\s+|system\s+)?(?:volume|audio|sound|speakers?)"
+    r"(?:\s+(up|down|mute|unmute|toggle|status|badhao|kam\s+karo|band\s+karo|chalu\s+karo))?$",
+    re.IGNORECASE,
+)
+_MIC_CTRL_RE = re.compile(
+    r"^(?:(mute|unmute|toggle|check|turn\s+on|turn\s+off|enable|disable)\s+)?(?:my\s+)?(?:mic|microphone)"
+    r"(?:\s+(mute|unmute|on|off|toggle|status|mute\s+karo|unmute\s+karo|band\s+karo|chalu\s+karo))?$",
+    re.IGNORECASE,
+)
+_DARK_MODE_RE = re.compile(
+    r"^(?:(turn\s+on|switch\s+on|enable|switch\s+to|turn\s+off|switch\s+off|disable|toggle|check)\s+)?(dark|light)\s+mode"
+    r"(?:\s+(on|off|toggle|status|chalu\s+karo|band\s+karo))?$",
+    re.IGNORECASE,
+)
+_KEEP_AWAKE_RE = re.compile(
+    r"^(?:(turn\s+on|enable|turn\s+off|disable|stop|toggle|check)\s+)?(?:keep\s+(?:screen\s+|pc\s+)?awake|stay\s+awake|caffeine)"
+    r"(?:\s+(on|off|toggle|status))?$",
+    re.IGNORECASE,
+)
+_DESKTOP_ICONS_RE = re.compile(
+    r"^(?:(hide|show|toggle|check)\s+)?desktop\s+icons"
+    r"(?:\s+(hide|show|on|off|toggle|status|chhupao|dikhao|band\s+karo|chalu\s+karo))?$",
+    re.IGNORECASE,
+)
+_PIN_WINDOW_RE = re.compile(
+    r"^(?:(pin|unpin|toggle\s+pin)\s+(?:this\s+|the\s+|active\s+|current\s+)?window|always\s+on\s+top(?:\s+(on|off|toggle))?)$",
+    re.IGNORECASE,
+)
+_POWER_LOCK_RE = re.compile(
+    r"^lock\s+(?:my\s+|the\s+)?(?:pc|laptop|computer|screen|workstation)$",
+    re.IGNORECASE,
+)
+_POWER_SCREEN_OFF_RE = re.compile(
+    r"^(?:turn\s+off\s+(?:the\s+)?(?:screen|display|monitor)|(?:screen|display|monitor)\s+off)$",
+    re.IGNORECASE,
+)
+_POWER_SLEEP_RE = re.compile(
+    r"^(?:sleep\s+(?:my\s+|the\s+)?(?:pc|laptop|computer)|put\s+(?:my\s+|the\s+)?(?:pc|laptop|computer)\s+to\s+sleep)$",
+    re.IGNORECASE,
+)
+_CURSOR_VIRTUAL_RE = re.compile(
+    r"^(?:use\s+(?:your\s+own|the\s+virtual|vayu)\s+cursor|(?:switch\s+to\s+)?virtual\s+cursor(?:\s+mode)?|vayu\s+cursor)$",
+    re.IGNORECASE,
+)
+_CURSOR_REAL_RE = re.compile(
+    r"^(?:control\s+(?:my|the|real)\s+cursor|(?:switch\s+to\s+)?real\s+cursor(?:\s+mode)?|use\s+real\s+cursor)$",
     re.IGNORECASE,
 )
 
@@ -283,6 +381,14 @@ class FastPathRouter:
                 label="get_system_info",
             )
 
+        hotspot_match = self._match_system_toggle(cleaned)
+        if hotspot_match is not None:
+            return hotspot_match
+
+        cursor_match = self._match_cursor_mode(cleaned)
+        if cursor_match is not None:
+            return cursor_match
+
         search_match = self._match_search(cleaned)
         if search_match is not None:
             return search_match
@@ -292,6 +398,209 @@ class FastPathRouter:
             return None
 
         return self._route_open_target(target)
+
+    def _toggle_action_from_parts(self, pre: str | None, post: str | None, *, default: str = "toggle") -> str:
+        raw = " ".join((pre or post or "").strip().lower().split())
+        if not raw:
+            return default
+        if raw in {"on", "turn on", "switch on", "enable", "on karo", "chalu", "chalu karo", "chalu kar do"}:
+            return "on"
+        if raw in {"off", "turn off", "switch off", "disable", "stop", "off karo", "band", "band karo", "band kar do"}:
+            return "off"
+        if raw in {"status", "check"}:
+            return "status"
+        if raw in {"up", "increase", "raise", "turn up", "badhao"}:
+            return "up"
+        if raw in {"down", "decrease", "lower", "dim", "turn down", "kam karo"}:
+            return "down"
+        if raw in {"mute", "mute karo"}:
+            return "mute"
+        if raw in {"unmute", "unmute karo"}:
+            return "unmute"
+        if raw in {"hide", "chhupao"}:
+            return "hide"
+        if raw in {"show", "dikhao"}:
+            return "show"
+        return "toggle"
+
+    def _match_cursor_mode(self, cleaned: str) -> FastPathMatch | None:
+        if _CURSOR_VIRTUAL_RE.match(cleaned):
+            return FastPathMatch(
+                tool_name="set_cursor_mode",
+                arguments={"mode": "virtual"},
+                label="set_cursor_mode(virtual)",
+            )
+        if _CURSOR_REAL_RE.match(cleaned):
+            return FastPathMatch(
+                tool_name="set_cursor_mode",
+                arguments={"mode": "real"},
+                label="set_cursor_mode(real)",
+            )
+        return None
+
+    def _match_system_toggle(self, cleaned: str) -> FastPathMatch | None:
+        if _HOTSPOT_ON_RE.match(cleaned):
+            return FastPathMatch(
+                tool_name="system_toggle",
+                arguments={"target": "hotspot", "action": "on"},
+                label="system_toggle(hotspot, on)",
+            )
+        if _HOTSPOT_OFF_RE.match(cleaned):
+            return FastPathMatch(
+                tool_name="system_toggle",
+                arguments={"target": "hotspot", "action": "off"},
+                label="system_toggle(hotspot, off)",
+            )
+        if _HOTSPOT_STATUS_RE.match(cleaned):
+            return FastPathMatch(
+                tool_name="system_toggle",
+                arguments={"target": "hotspot", "action": "status"},
+                label="system_toggle(hotspot, status)",
+            )
+
+        for pat, target_name in (
+            (_WIFI_RE, "wifi"),
+            (_BT_RE, "bluetooth"),
+            (_NIGHT_LIGHT_RE, "night_light"),
+        ):
+            m = pat.match(cleaned)
+            if m:
+                act = self._toggle_action_from_parts(m.group(1), m.group(2))
+                return FastPathMatch(
+                    tool_name="system_toggle",
+                    arguments={"target": target_name, "action": act},
+                    label=f"system_toggle({target_name}, {act})",
+                )
+
+        m = _BRIGHTNESS_VAL_RE.match(cleaned)
+        if m:
+            val = max(0, min(100, int(m.group(1))))
+            return FastPathMatch(
+                tool_name="system_toggle",
+                arguments={"target": "brightness", "action": "set", "value": val},
+                label=f"system_toggle(brightness, set={val})",
+            )
+
+        m = _BRIGHTNESS_STEP_RE.match(cleaned)
+        if m and (m.group(1) or m.group(2)):
+            act = self._toggle_action_from_parts(m.group(1), m.group(2), default="status")
+            return FastPathMatch(
+                tool_name="system_toggle",
+                arguments={"target": "brightness", "action": act},
+                label=f"system_toggle(brightness, {act})",
+            )
+
+        m = _VOLUME_VAL_RE.match(cleaned)
+        if m:
+            val = max(0, min(100, int(m.group(1))))
+            return FastPathMatch(
+                tool_name="system_toggle",
+                arguments={"target": "volume", "action": "set", "value": val},
+                label=f"system_toggle(volume, set={val})",
+            )
+
+        m = _VOLUME_CTRL_RE.match(cleaned)
+        if m and (m.group(1) or m.group(2)):
+            act = self._toggle_action_from_parts(m.group(1), m.group(2), default="status")
+            if act == "off":
+                act = "mute"
+            elif act == "on":
+                act = "unmute"
+            return FastPathMatch(
+                tool_name="system_toggle",
+                arguments={"target": "volume", "action": act},
+                label=f"system_toggle(volume, {act})",
+            )
+
+        m = _MIC_CTRL_RE.match(cleaned)
+        if m and (m.group(1) or m.group(2)):
+            act = self._toggle_action_from_parts(m.group(1), m.group(2), default="toggle")
+            if act == "off":
+                act = "mute"
+            elif act == "on":
+                act = "unmute"
+            return FastPathMatch(
+                tool_name="system_toggle",
+                arguments={"target": "mic_mute", "action": act},
+                label=f"system_toggle(mic_mute, {act})",
+            )
+
+        m = _DARK_MODE_RE.match(cleaned)
+        if m:
+            pre, kind, post = m.group(1), m.group(2).lower(), m.group(3)
+            raw_act = self._toggle_action_from_parts(pre, post, default="on")
+            if raw_act == "status":
+                act = "status"
+            elif raw_act == "toggle":
+                act = "toggle"
+            elif kind == "dark":
+                act = "light" if raw_act == "off" else "dark"
+            else:
+                act = "dark" if raw_act == "off" else "light"
+            return FastPathMatch(
+                tool_name="system_toggle",
+                arguments={"target": "dark_mode", "action": act},
+                label=f"system_toggle(dark_mode, {act})",
+            )
+
+        m = _KEEP_AWAKE_RE.match(cleaned)
+        if m:
+            act = self._toggle_action_from_parts(m.group(1), m.group(2), default="on")
+            return FastPathMatch(
+                tool_name="system_toggle",
+                arguments={"target": "keep_awake", "action": act},
+                label=f"system_toggle(keep_awake, {act})",
+            )
+
+        m = _DESKTOP_ICONS_RE.match(cleaned)
+        if m:
+            act = self._toggle_action_from_parts(m.group(1), m.group(2), default="toggle")
+            if act == "off":
+                act = "hide"
+            elif act == "on":
+                act = "show"
+            return FastPathMatch(
+                tool_name="system_toggle",
+                arguments={"target": "desktop_icons", "action": act},
+                label=f"system_toggle(desktop_icons, {act})",
+            )
+
+        m = _PIN_WINDOW_RE.match(cleaned)
+        if m:
+            lead = (m.group(1) or "").strip().lower()
+            tail = (m.group(2) or "").strip().lower()
+            if lead == "unpin" or tail == "off":
+                act = "off"
+            elif "toggle" in lead or tail == "toggle":
+                act = "toggle"
+            else:
+                act = "on"
+            return FastPathMatch(
+                tool_name="system_toggle",
+                arguments={"target": "pin_window", "action": act},
+                label=f"system_toggle(pin_window, {act})",
+            )
+
+        if _POWER_LOCK_RE.match(cleaned):
+            return FastPathMatch(
+                tool_name="system_toggle",
+                arguments={"target": "power", "action": "lock"},
+                label="system_toggle(power, lock)",
+            )
+        if _POWER_SCREEN_OFF_RE.match(cleaned):
+            return FastPathMatch(
+                tool_name="system_toggle",
+                arguments={"target": "power", "action": "screen_off"},
+                label="system_toggle(power, screen_off)",
+            )
+        if _POWER_SLEEP_RE.match(cleaned):
+            return FastPathMatch(
+                tool_name="system_toggle",
+                arguments={"target": "power", "action": "sleep"},
+                label="system_toggle(power, sleep)",
+            )
+
+        return None
 
     def _match_memory(self, cleaned: str) -> FastPathMatch | None:
         if re.match(
@@ -587,6 +896,25 @@ class FastPathRouter:
                     tool_name="open_website",
                     arguments={"url": target},
                     label=f"open_website({target})",
+                )
+
+        # Explicit "<name> app" / "<name> application" routes directly to universal open_app
+        if trimmed != lower and trimmed and not any(ch in trimmed for ch in (".", "/", "\\")):
+            return FastPathMatch(
+                tool_name="open_app",
+                arguments={"app_name": trimmed},
+                label=f"open_app({trimmed})",
+            )
+
+        # Sub-millisecond lookup against already-cached WindowsAppIndex (zero subprocess in Fast-Path)
+        app_idx = get_default_app_index()
+        if app_idx.is_cached:
+            matched_app, _ = app_idx.resolve(trimmed or target)
+            if matched_app is not None:
+                return FastPathMatch(
+                    tool_name="open_app",
+                    arguments={"app_name": matched_app.name},
+                    label=f"open_app({matched_app.name})",
                 )
 
         return None

@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 FILE_ATTRIBUTE_SYSTEM = 0x4
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
@@ -241,3 +242,14 @@ def validate_safe_to_delete(path: Path) -> tuple[bool, str]:
             return False, f"Blocked: Cannot delete protected directory/item '{resolved}'."
 
     return True, ""
+
+
+def requires_tool_confirmation(tool_name: str, tool_args: dict[str, Any] | None = None) -> bool:
+    """Return True when a dynamic argument combination (e.g. system sleep) needs confirmation."""
+    args = tool_args or {}
+    if tool_name == "system_toggle":
+        target = " ".join(str(args.get("target", "")).strip().lower().split())
+        action = " ".join(str(args.get("action", "")).strip().lower().split())
+        if target == "sleep" or (target == "power" and action == "sleep"):
+            return True
+    return False

@@ -10,6 +10,7 @@ from PySide6.QtGui import (
     QBrush,
     QColor,
     QConicalGradient,
+    QGuiApplication,
     QPainter,
     QPainterPath,
     QPaintEvent,
@@ -131,6 +132,14 @@ class VayuWaveOverlay(QWidget):
             WAVE_PADDING_PX,
             WAVE_PADDING_PX,
         )
+        screen = (
+            QGuiApplication.screenAt(self._target_rect.center())
+            or QGuiApplication.primaryScreen()
+        )
+        if screen is not None:
+            avail = screen.availableGeometry()
+            if padded.top() < avail.top() <= self._target_rect.top():
+                padded.setTop(avail.top())
         self.setGeometry(padded)
 
         # Hard Zero-Leak Gate before showing or painting a single frame
@@ -186,9 +195,12 @@ class VayuWaveOverlay(QWidget):
         if envelope <= 0.01:
             return
 
+        geom = self.geometry()
+        origin_x = float(self._target_rect.x() - geom.x())
+        origin_y = float(self._target_rect.y() - geom.y())
         base = QRectF(
-            float(WAVE_PADDING_PX),
-            float(WAVE_PADDING_PX),
+            origin_x,
+            origin_y,
             float(self._target_rect.width()),
             float(self._target_rect.height()),
         )

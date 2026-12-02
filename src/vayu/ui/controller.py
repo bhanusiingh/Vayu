@@ -21,6 +21,12 @@ from vayu.core.text_utils import SentenceBuffer, split_for_speech
 from vayu.memory.store import MemoryStore
 from vayu.tools import ToolRegistry, build_default_registry
 from vayu.tools.active_input import set_click_to_write_notifier
+from vayu.tools.cursor_control import (
+    cancel_cursor_actions,
+    get_default_cursor_controller,
+    set_cursor_mode as apply_cursor_mode,
+    set_cursor_notifiers,
+)
 from vayu.voice.audio import DEFAULT_MIN_SPEECH_SEC, DEFAULT_SILENCE_SEC, play_chime, record_utterance
 from vayu.voice.interrupt import SpokenInterruptMonitor
 from vayu.voice.stt import FasterWhisperSTT
@@ -54,6 +60,8 @@ class VayuUIController(QObject):
     history_cleared = Signal()
     status_note = Signal(str)
     click_to_write_status = Signal(str, bool)
+    cursor_mode_changed = Signal(str)  # virtual | real
+    cursor_overlay_event = Signal(str, int, int, bool)  # kind, x, y, visible
     error_occurred = Signal(str)
 
     def __init__(
@@ -123,11 +131,41 @@ class VayuUIController(QObject):
         self._hands_free_thread: threading.Thread | None = None
         self._capture_hide_ack = threading.Event()
         self._voice_lock = threading.Lock()
+        self._cursor_mode = str(getattr(self.settings, "CURSOR_MODE", "virtual")).strip().lower()
         set_click_to_write_notifier(self._on_click_to_write_status)
+        set_cursor_notifiers(
+            mode_cb=self._on_cursor_mode_changed,
+            overlay_cb=self._on_cursor_overlay_event,
+        )
 
     @property
     def is_hands_free_active(self) -> bool:
         return self._hands_free_thread is not None and self._hands_free_thread.is_alive()
+
+    @property
+    def cursor_mode(self) -> str:
+        return self._cursor_mode
+
+    def _on_cursor_mode_changed(self, mode: str) -> None:
+        self._cursor_mode = str(mode)
+        self.cursor_mode_changed.emit(self._cursor_mode)
+
+    def _on_cursor_overlay_event(self, kind: str, x: int, y: int, visible: bool) -> None:
+        self.cursor_overlay_event.emit(str(kind), int(x), int(y), bool(visible))
+
+    def set_cursor_mode(self, mode: str) -> str:
+        """Switch cursor mode cleanly between `'virtual'` and `'real'`."""
+        msg = apply_cursor_mode(mode)
+        self._cursor_mode = get_default_cursor_controller().mode
+        return msg
+
+    def toggle_cursor_mode(self) -> str:
+        """Toggle between `'virtual'` (Vayu stealth overlay) and `'real'` hardware cursor."""
+        return self.set_cursor_mode("real" if self._cursor_mode == "virtual" else "virtual")
+
+    def abort_cursor(self) -> None:
+        """Immediately cancel active cursor glides and hide the virtual pointer overlay."""
+        cancel_cursor_actions()
 
     @property
     def is_silent_stealth(self) -> bool:
@@ -451,6 +489,8 @@ class VayuUIController(QObject):
     def shutdown(self) -> None:
         """Gracefully stop background listeners, TTS, Playwright browser, and SQLite store."""
         set_click_to_write_notifier(None)
+        set_cursor_notifiers(mode_cb=None, overlay_cb=None)
+        cancel_cursor_actions()
         self._shutdown_event.set()
         self._voice_abort_event.set()
         self._hands_free_stop.set()
@@ -509,10 +549,17 @@ class VayuUIController(QObject):
             pending = _PendingConfirmation(event=threading.Event())
             self._pending_confirms[req_id] = pending
 
-        is_destructive = tool_name == "delete_path"
+        is_destructive = tool_name == "delete_path" or (
+            tool_name == "system_toggle"
+            and str(tool_args.get("target", "")).strip().lower() in {"power", "sleep"}
+            and str(tool_args.get("action", "")).strip().lower() in {"sleep", "toggle"}
+        )
         if tool_name == "delete_path":
             title = "Confirm Recycle Bin Delete"
             details = f"Move '{tool_args.get('path', '')}' to the Windows Recycle Bin?"
+        elif tool_name == "system_toggle":
+            title = "Confirm System Sleep"
+            details = "Put Windows 11 into Sleep mode? Active voice and HUD sessions will pause."
         elif tool_name == "send_whatsapp_message":
             contact = str(tool_args.get("contact", "")).strip() or "contact"
             msg = str(tool_args.get("message", "")).strip()
