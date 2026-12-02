@@ -458,3 +458,108 @@ def test_hud_silent_stealth_and_stealth_verified_capture_bypass(qt_app: Any, tmp
     _ = time.perf_counter()
 
     controller.shutdown()
+
+
+def test_hud_phase8_hotkey_diagnostics_capture_order_and_ipc_quit(
+    qt_app: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes
+    import sys
+
+    from vayu.config import Settings
+    from vayu.core.diagnostics import GpuResidencyStatus
+    from vayu.ui.app import register_hud_hotkeys, start_ipc_server, try_activate_existing_instance
+    from vayu.ui.controller import VayuUIController
+    from vayu.ui.hotkeys import GlobalHotkeyManager
+    from vayu.ui.hud import VayuHUD
+
+    settings = Settings(
+        MEMORY_ENABLED=False,
+        MEMORY_DB_PATH=str(tmp_path / "mem.db"),
+    )
+    controller = VayuUIController(
+        settings=settings,
+        agent=_Phase75FakeAgent(),  # type: ignore[arg-type]
+        stt=_Phase75FakeSTT(),  # type: ignore[arg-type]
+        tts=_Phase75FakeTTS(),  # type: ignore[arg-type]
+        check_vram_fn=lambda *_a: None,  # type: ignore[return-value]
+    )
+    hud = VayuHUD(controller)
+
+    if sys.platform == "win32":
+        monkeypatch.setattr(
+            ctypes.windll.user32,
+            "RegisterHotKey",
+            lambda _hwnd, _hid, _mod, vk: 0 if vk == ord("S") else 1,
+        )
+        monkeypatch.setattr(
+            ctypes.windll.user32,
+            "UnregisterHotKey",
+            lambda _hwnd, _hid: 1,
+        )
+
+    mgr = GlobalHotkeyManager()
+    monkeypatch.setattr(mgr, "install", lambda: None)
+
+    quit_calls: list[bool] = []
+    register_hud_hotkeys(mgr, hud, controller, lambda: quit_calls.append(True))
+
+    if sys.platform == "win32":
+        assert settings.HUD_VISION_HOTKEY in mgr.failed
+        assert "Hotkey conflict:" in hud._speed_pill.text()
+        assert "Passive Vision" in hud.toolTip() or "Hotkey conflicts:" in hud.toolTip()
+        # Conflict remains visible even after GPU warmup completes
+        hud._on_warmup_completed(
+            GpuResidencyStatus(
+                model=settings.MODEL_NAME,
+                loaded=True,
+                size_bytes=100,
+                size_vram_bytes=100,
+            ),
+            "",
+        )
+        assert "Hotkey conflict:" in hud._speed_pill.text()
+
+    # Verify hotkey callbacks snapshot non-Vayu foreground BEFORE showing HUD
+    call_order: list[str] = []
+    monkeypatch.setattr(hud, "capture_external_foreground", lambda: call_order.append("capture") or (1, "Ext"))
+    monkeypatch.setattr(hud, "toggle_visibility", lambda: call_order.append("toggle"))
+    hud_id = next(hid for hid, (combo, _cb) in mgr._callbacks.items() if combo == settings.HUD_HOTKEY)
+    mgr._dispatch_id(hud_id)
+    assert call_order == ["capture", "toggle"]
+
+    # Verify QLocalServer handles "QUIT" cleanly across processes for --restart
+    import os
+    import subprocess
+
+    ipc_name = f"vayu_test_quit_{tmp_path.name}"
+    server = start_ipc_server(ipc_name, hud, controller, lambda: quit_calls.append(True), parent=qt_app)
+    child_env = os.environ.copy()
+    child_env["QT_QPA_PLATFORM"] = "offscreen"
+    child_code = (
+        "from PySide6.QtCore import QCoreApplication; "
+        "from vayu.ui.app import try_activate_existing_instance; "
+        "app = QCoreApplication(['ipc-test']); "
+        f"print(try_activate_existing_instance('QUIT', server_name={ipc_name!r}, timeout_ms=500))"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", child_code],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env=child_env,
+    )
+    try:
+        _pump_until(qt_app, lambda: bool(quit_calls), timeout_sec=4.0)
+        out, _ = proc.communicate(timeout=4.0)
+        assert "True" in out
+        assert quit_calls == [True]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        server.close()
+        mgr.unregister_all()
+        controller.shutdown()
+        hud.close()

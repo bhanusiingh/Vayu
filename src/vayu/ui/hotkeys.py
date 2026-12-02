@@ -165,6 +165,8 @@ class GlobalHotkeyManager(QObject):
         self._next_id = 100
         self._filter = _WinHotkeyNativeFilter(self._dispatch_id)
         self._filter_installed = False
+        self.registered: dict[str, str] = {}
+        self.failed: dict[str, str] = {}
 
     def install(self) -> None:
         """Install native event filter onto the active `QCoreApplication`."""
@@ -173,12 +175,20 @@ class GlobalHotkeyManager(QObject):
             app.installNativeEventFilter(self._filter)
             self._filter_installed = True
 
-    def register(self, hotkey_str: str, callback: Callable[[], None]) -> int | None:
-        """Parse and register a global hotkey; returns hotkey ID or None if unavailable."""
+    def register(
+        self,
+        hotkey_str: str,
+        callback: Callable[[], None],
+        *,
+        label: str = "",
+    ) -> int | None:
+        """Parse and register a global hotkey; record diagnostics and return ID or None."""
+        action_label = label.strip() or format_hotkey_label(hotkey_str)
         try:
             modifiers, vk_code = parse_hotkey(hotkey_str)
         except ValueError as exc:
             _LOGGER.warning("Invalid hotkey %r ignored: %s", hotkey_str, exc)
+            self.failed[hotkey_str] = str(exc)
             return None
 
         self.install()
@@ -189,15 +199,26 @@ class GlobalHotkeyManager(QObject):
             ok = bool(ctypes.windll.user32.RegisterHotKey(None, hotkey_id, modifiers, vk_code))
             if not ok:
                 err_code = ctypes.GetLastError() if hasattr(ctypes, "GetLastError") else 0
+                reason = f"Win32 error {err_code} (already claimed)"
                 _LOGGER.warning(
                     "Could not register global hotkey %r (Win32 error=%s; already claimed by another app).",
                     hotkey_str,
                     err_code,
                 )
+                self.failed[hotkey_str] = reason
                 return None
 
         self._callbacks[hotkey_id] = (hotkey_str, callback)
+        self.failed.pop(hotkey_str, None)
+        self.registered[hotkey_str] = action_label
         return hotkey_id
+
+    def format_diagnostics(self) -> str:
+        """Return a concise summary of registered and conflicting hotkeys."""
+        if not self.failed:
+            return f"Hotkeys active ({len(self.registered)})"
+        conflicts = ", ".join(f"{k}: {v}" for k, v in self.failed.items())
+        return f"Hotkey conflicts ({len(self.failed)}): {conflicts}"
 
     def unregister_all(self) -> None:
         """Unregister all Win32 hotkeys and remove native event filter cleanly."""
@@ -208,6 +229,8 @@ class GlobalHotkeyManager(QObject):
                 except Exception:
                     pass
         self._callbacks.clear()
+        self.registered.clear()
+        self.failed.clear()
 
         app = QCoreApplication.instance()
         if app is not None and self._filter_installed:

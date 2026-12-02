@@ -18,6 +18,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from vayu.tools.desktop_control import (
+    capture_current_external_window,
+    register_own_hwnd,
+)
 from vayu.ui import theme
 from vayu.ui.controller import VayuUIController
 from vayu.ui.hotkeys import format_hotkey_label
@@ -468,6 +472,8 @@ class VayuHUD(QWidget):
             else bool(force_no_activate)
         )
         opacity = getattr(self, "_hud_opacity", float(settings.HUD_OPACITY))
+        if self.testAttribute(Qt.WidgetAttribute.WA_WState_Created):
+            register_own_hwnd(int(self.winId()))
         result = apply_stealth_to_widget(
             self,
             exclude_capture=bool(settings.HUD_STEALTH_CAPTURE),
@@ -480,6 +486,47 @@ class VayuHUD(QWidget):
         self._sync_opaque_fallback_style()
         self._update_stealth_badge()
         return result
+
+    def capture_external_foreground(self) -> tuple[int, str]:
+        """Record the active non-Vayu foreground window before showing or focusing HUD."""
+        own_hwnd = (
+            int(self.winId())
+            if self.testAttribute(Qt.WidgetAttribute.WA_WState_Created)
+            else 0
+        )
+        if own_hwnd:
+            register_own_hwnd(own_hwnd)
+        return capture_current_external_window(own_hwnd=own_hwnd)
+
+    def set_hotkey_diagnostics(
+        self,
+        *,
+        registered: dict[str, str],
+        failed: dict[str, str],
+    ) -> None:
+        """Surface global hotkey registration status and conflicts in HUD pills/tooltips."""
+        self._hotkey_conflict_summary = ""
+        lines: list[str] = []
+        if registered:
+            lines.append(
+                "Registered hotkeys: "
+                + ", ".join(f"{format_hotkey_label(k)} ({v})" for k, v in registered.items())
+            )
+        if failed:
+            conflict_items = ", ".join(
+                f"{format_hotkey_label(k)}: {reason}" for k, reason in failed.items()
+            )
+            lines.append(f"Hotkey conflicts: {conflict_items}")
+            self._hotkey_conflict_summary = f"Hotkey conflict: {', '.join(failed)}"[:48]
+            self._set_pill_style(
+                self._speed_pill,
+                self._hotkey_conflict_summary,
+                theme.STATUS_AMBER,
+            )
+        tooltip = "\n".join(lines) if lines else "Vayu HUD"
+        self.setToolTip(tooltip)
+        self._speed_pill.setToolTip(tooltip)
+        self._stealth_pill.setToolTip(tooltip)
 
     def _on_topmost_tick(self) -> None:
         if not self.isVisible():
@@ -527,6 +574,7 @@ class VayuHUD(QWidget):
 
     def show_passive(self) -> None:
         """Show HUD without stealing Win32 keyboard focus (`WS_EX_NOACTIVATE`)."""
+        self.capture_external_foreground()
         if not self._user_repositioned:
             self._position_top_center()
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
@@ -537,6 +585,7 @@ class VayuHUD(QWidget):
 
     def show_and_focus(self, *, focus: bool | None = None) -> None:
         """Show HUD at top-center (or last dragged spot), focusing unless no-activate is set."""
+        self.capture_external_foreground()
         should_focus = (
             not bool(self.controller.settings.HUD_NO_ACTIVATE_ON_SHOW)
             if focus is None
@@ -629,7 +678,11 @@ class VayuHUD(QWidget):
             self._set_pill_style(self._gpu_pill, "GPU: offline", theme.STATUS_ROSE)
             self._speed_pill.setText(error_msg[:45])
         elif residency is not None:
-            self._speed_pill.setText("Ready")
+            conflict = getattr(self, "_hotkey_conflict_summary", "")
+            if conflict:
+                self._set_pill_style(self._speed_pill, conflict, theme.STATUS_AMBER)
+            else:
+                self._speed_pill.setText("Ready")
 
     def _on_vram_updated(self, residency: Any) -> None:
         if residency is None or getattr(residency, "error", None):
@@ -683,7 +736,15 @@ class VayuHUD(QWidget):
             turn.append_content(delta)
             if not self.is_expanded:
                 self._sync_hud_height(expanded=True)
-            QTimer.singleShot(45, lambda: (self._sync_hud_height(expanded=True), self._scroll_to_bottom()))
+            QTimer.singleShot(
+                45,
+                lambda: (
+                    self._sync_hud_height(expanded=bool(self._turns))
+                    if self._turns
+                    else None,
+                    self._scroll_to_bottom(),
+                ),
+            )
 
     def _on_tool_event(self, tool_name: str, summary: str, is_fast_path: bool, success: bool) -> None:
         turn = self._current_turn()

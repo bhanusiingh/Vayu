@@ -5,6 +5,11 @@ from __future__ import annotations
 import webbrowser
 from urllib.parse import quote_plus, urlparse
 
+from vayu.tools.desktop_control import (
+    find_active_browser_window,
+    open_url_in_existing_browser_tab,
+)
+
 WEBSITE_SHORTHANDS: dict[str, str] = {
     "youtube": "https://www.youtube.com",
     "yt": "https://www.youtube.com",
@@ -47,19 +52,33 @@ def normalize_website_url(url: str) -> str:
     return f"https://{raw}"
 
 
+def _try_open_in_active_browser(target_url: str) -> str | None:
+    active = find_active_browser_window("")
+    if active is None:
+        return None
+    hwnd, _title, browser_name = active
+    if open_url_in_existing_browser_tab(hwnd, target_url):
+        return browser_name
+    return None
+
+
 def open_website(url: str) -> str:
-    """Normalize shorthand or domain URL and open it in the default browser."""
+    """Open URL as a new tab in the active browser window if open, else system default."""
     try:
         normalized = normalize_website_url(url)
     except ValueError as exc:
         return f"Error: {exc}"
+
+    reused = _try_open_in_active_browser(normalized)
+    if reused is not None:
+        return f"Opened website in existing {reused.title()} window tab: {normalized}"
 
     webbrowser.open(normalized)
     return f"Opened website: {normalized}"
 
 
 def search_web(query: str, engine: str = "google") -> str:
-    """Search Google, YouTube, GitHub, or Stack Overflow in the default browser."""
+    """Search Google, YouTube, GitHub, or Stack Overflow in an active browser tab or default."""
     cleaned_query = query.strip()
     if not cleaned_query:
         return "Error: Search query cannot be empty."
@@ -71,6 +90,10 @@ def search_web(query: str, engine: str = "google") -> str:
         return f"Error: Unsupported search engine '{engine}'. Supported: {supported}."
 
     target_url = template.format(query=quote_plus(cleaned_query))
+    reused = _try_open_in_active_browser(target_url)
+    if reused is not None:
+        return f"Searched {engine_key} in existing {reused.title()} window tab for: {cleaned_query}"
+
     webbrowser.open(target_url)
     return f"Searched {engine_key} for: {cleaned_query}"
 

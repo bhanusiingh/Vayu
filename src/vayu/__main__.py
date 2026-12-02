@@ -402,6 +402,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Start the HUD daemon minimized silently in the Windows System Tray (implies --hud).",
     )
+    parser.add_argument(
+        "--restart",
+        action="store_true",
+        help="Send QUIT to any already-running Vayu HUD instance, wait cleanly, and start fresh.",
+    )
     return parser.parse_args(argv)
 
 
@@ -415,12 +420,13 @@ def main(argv: list[str] | None = None) -> int:
         and not args.ptt
         and (getattr(sys, "frozen", False) or (sys.stdin is None and sys.stdout is None))
     )
-    if args.hud or args.tray or auto_gui_no_console:
+    if args.hud or args.tray or args.restart or auto_gui_no_console:
         from vayu.ui.app import run_hud_app
 
         return run_hud_app(
             settings=settings,
             start_minimized=(True if args.tray else None),
+            restart=bool(args.restart),
         )
 
     console = Console()

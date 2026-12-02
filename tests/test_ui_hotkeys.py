@@ -157,3 +157,49 @@ def test_register_and_unregister_all_phase75_hotkeys(monkeypatch: pytest.MonkeyP
     if sys.platform == "win32":
         assert len(registered) == 8
         assert unregistered == [hid for hid in ids if hid is not None]
+
+
+def test_phase8_defaults_unchanged_and_hotkey_diagnostics(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    from vayu.config import Settings
+
+    cfg = Settings(MEMORY_ENABLED=False)
+    assert cfg.HUD_HOTKEY == "ctrl+alt+v"
+    assert cfg.HUD_PTT_HOTKEY == "ctrl+alt+space"
+    assert cfg.HUD_VISION_HOTKEY == "ctrl+alt+s"
+    assert cfg.HUD_CLICK_THROUGH_HOTKEY == "ctrl+alt+t"
+    assert cfg.HUD_OPACITY_UP_HOTKEY == "ctrl+alt+up"
+    assert cfg.HUD_OPACITY_DOWN_HOTKEY == "ctrl+alt+down"
+    assert cfg.HUD_PANIC_HOTKEY == "ctrl+alt+shift+h"
+    assert cfg.HUD_QUIT_HOTKEY == "ctrl+alt+q"
+
+    if sys.platform == "win32":
+        monkeypatch.setattr(
+            ctypes.windll.user32,
+            "RegisterHotKey",
+            lambda _hwnd, _hid, _mod, vk: 0 if vk == ord("S") else 1,
+        )
+        monkeypatch.setattr(
+            ctypes.windll.user32,
+            "UnregisterHotKey",
+            lambda _hwnd, _hid: 1,
+        )
+
+    mgr = GlobalHotkeyManager()
+    monkeypatch.setattr(mgr, "install", lambda: None)
+
+    assert mgr.register(cfg.HUD_HOTKEY, lambda: None, label="Show / Hide HUD") is not None
+    if sys.platform == "win32":
+        assert mgr.register(cfg.HUD_VISION_HOTKEY, lambda: None, label="Passive Vision") is None
+        assert cfg.HUD_VISION_HOTKEY in mgr.failed
+        assert "already claimed" in mgr.failed[cfg.HUD_VISION_HOTKEY]
+    assert mgr.register("invalid+badkey", lambda: None, label="Broken") is None
+    assert "invalid+badkey" in mgr.failed
+    assert cfg.HUD_HOTKEY in mgr.registered
+    assert mgr.registered[cfg.HUD_HOTKEY] == "Show / Hide HUD"
+    assert "Hotkey conflicts" in mgr.format_diagnostics()
+
+    mgr.unregister_all()
+    assert mgr.registered == {}
+    assert mgr.failed == {}

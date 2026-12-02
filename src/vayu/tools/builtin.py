@@ -12,6 +12,7 @@ from vayu.tools.browser import (
 )
 from vayu.tools.browser_controller import BrowserController
 from vayu.tools.browser_profiles import create_browser_profile
+from vayu.tools.active_input import read_active_textbox, write_to_active_textbox
 from vayu.tools.desktop_control import close_browser_tab
 from vayu.tools.whatsapp import send_whatsapp_message
 from vayu.tools.filesystem import (
@@ -599,6 +600,53 @@ def build_default_registry(
             "required": ["query"],
         },
         handler=_forget_fact,
+    )
+
+    registry.register(
+        name="read_active_textbox",
+        description=(
+            "Losslessly read text from the user's last active non-Vayu chat box, input field, "
+            "or editor window without taking a screenshot. Preserves clipboard."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "select_all": {
+                    "type": "boolean",
+                    "description": "True (default) to fall back to Ctrl+A + Ctrl+C if nothing is selected.",
+                }
+            },
+            "required": [],
+        },
+        handler=read_active_textbox,
+    )
+
+    registry.register(
+        name="write_to_active_textbox",
+        description=(
+            "Write, replace, or type text directly into the user's last active non-Vayu chat box, "
+            "chat bar, search bar, or editor window cleanly via clipboard + Win32 paste. "
+            "Keep submit=false unless the user explicitly asked to send/submit/press enter."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "description": "Exact text to insert into the active input box or editor.",
+                },
+                "replace": {
+                    "type": "boolean",
+                    "description": "True (default) to clear existing draft before pasting; false to insert at cursor.",
+                },
+                "submit": {
+                    "type": "boolean",
+                    "description": "True only if user explicitly asked to send/submit/press Enter; false by default.",
+                },
+            },
+            "required": ["text"],
+        },
+        handler=write_to_active_textbox,
     )
 
     return registry

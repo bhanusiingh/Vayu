@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from collections.abc import Callable
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QObject, Qt
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
 from vayu.config import Settings, get_settings
 from vayu.ui.controller import VayuUIController
-from vayu.ui.hotkeys import GlobalHotkeyManager
+from vayu.ui.hotkeys import GlobalHotkeyManager, format_hotkey_label
 from vayu.ui.hud import VayuHUD
 from vayu.ui.tray import VayuTrayIcon
 
@@ -33,8 +34,70 @@ def try_activate_existing_instance(
     payload = f"{command.strip().upper()}\n".encode("utf-8")
     sock.write(payload)
     sock.waitForBytesWritten(timeout_ms)
+    if command.strip().upper() == "QUIT":
+        sock.waitForReadyRead(min(timeout_ms, 200))
     sock.disconnectFromServer()
     return True
+
+
+def restart_existing_instance(
+    *,
+    server_name: str = DEFAULT_IPC_NAME,
+    wait_timeout_sec: float = 2.5,
+) -> bool:
+    """Ask a running Vayu HUD daemon to QUIT cleanly and wait up to `wait_timeout_sec`."""
+    if not try_activate_existing_instance("QUIT", server_name=server_name):
+        return False
+
+    deadline = time.monotonic() + max(0.2, float(wait_timeout_sec))
+    while time.monotonic() < deadline:
+        probe = QLocalSocket()
+        probe.connectToServer(server_name)
+        still_alive = probe.waitForConnected(60)
+        if still_alive:
+            probe.disconnectFromServer()
+            time.sleep(0.05)
+        else:
+            time.sleep(0.08)
+            break
+    QLocalServer.removeServer(server_name)
+    return True
+
+
+def start_ipc_server(
+    ipc_name: str,
+    hud: VayuHUD,
+    controller: VayuUIController,
+    quit_callback: Callable[[], None],
+    parent: QObject | None = None,
+) -> QLocalServer:
+    """Start single-instance `QLocalServer` handling `SHOW`, `PTT`, and `QUIT` commands."""
+    QLocalServer.removeServer(ipc_name)
+    ipc_server = QLocalServer(parent)
+    ipc_server.listen(ipc_name)
+
+    def _on_ipc_connection() -> None:
+        client = ipc_server.nextPendingConnection()
+        if client is None:
+            return
+        if client.bytesAvailable() > 0 or client.waitForReadyRead(120):
+            cmd = bytes(client.readAll()).decode("utf-8", errors="ignore").strip().upper()
+            if cmd == "QUIT":
+                client.write(b"BYE\n")
+                client.waitForBytesWritten(80)
+                client.close()
+                client.deleteLater()
+                quit_callback()
+                return
+            hud.capture_external_foreground()
+            hud.show_and_focus()
+            if cmd == "PTT":
+                controller.start_ptt_async()
+        client.close()
+        client.deleteLater()
+
+    ipc_server.newConnection.connect(_on_ipc_connection)
+    return ipc_server
 
 
 def create_tray_icon(
@@ -56,19 +119,37 @@ def register_hud_hotkeys(
     controller: VayuUIController,
     quit_callback: Callable[[], None],
 ) -> None:
-    """Register all Phase 7 & Phase 7.5 global Windows hotkeys."""
+    """Register all Phase 7 & Phase 7.5 global Windows hotkeys with diagnostics."""
     cfg = controller.settings
-    hotkeys.register(cfg.HUD_HOTKEY, hud.toggle_visibility)
-    hotkeys.register(cfg.HUD_PTT_HOTKEY, lambda: (hud.show_and_focus(), controller.start_ptt_async()))
+    hotkeys.register(
+        cfg.HUD_HOTKEY,
+        lambda: (hud.capture_external_foreground(), hud.toggle_visibility()),
+        label="Show / Hide HUD",
+    )
+    hotkeys.register(
+        cfg.HUD_PTT_HOTKEY,
+        lambda: (
+            hud.capture_external_foreground(),
+            hud.show_and_focus(),
+            controller.start_ptt_async(),
+        ),
+        label="Push-to-Talk",
+    )
     hotkeys.register(
         cfg.HUD_VISION_HOTKEY,
-        lambda: (hud.show_passive(), controller.capture_screen_async(hd=False)),
+        lambda: (
+            hud.capture_external_foreground(),
+            hud.show_passive(),
+            controller.capture_screen_async(hd=False),
+        ),
+        label="Passive Vision",
     )
-    hotkeys.register(cfg.HUD_CLICK_THROUGH_HOTKEY, hud.toggle_click_through)
-    hotkeys.register(cfg.HUD_PANIC_HOTKEY, hud.panic_hide)
-    hotkeys.register(cfg.HUD_OPACITY_UP_HOTKEY, lambda: hud.step_opacity(0.1))
-    hotkeys.register(cfg.HUD_OPACITY_DOWN_HOTKEY, lambda: hud.step_opacity(-0.1))
-    hotkeys.register(cfg.HUD_QUIT_HOTKEY, quit_callback)
+    hotkeys.register(cfg.HUD_CLICK_THROUGH_HOTKEY, hud.toggle_click_through, label="Pass-Through")
+    hotkeys.register(cfg.HUD_PANIC_HOTKEY, hud.panic_hide, label="Panic Hide")
+    hotkeys.register(cfg.HUD_OPACITY_UP_HOTKEY, lambda: hud.step_opacity(0.1), label="Opacity +")
+    hotkeys.register(cfg.HUD_OPACITY_DOWN_HOTKEY, lambda: hud.step_opacity(-0.1), label="Opacity -")
+    hotkeys.register(cfg.HUD_QUIT_HOTKEY, quit_callback, label="Quit Vayu")
+    hud.set_hotkey_diagnostics(registered=hotkeys.registered, failed=hotkeys.failed)
 
 
 def configure_zero_vram_qt() -> None:
@@ -83,6 +164,7 @@ def run_hud_app(
     settings: Settings | None = None,
     start_minimized: bool | None = None,
     start_ptt: bool = False,
+    restart: bool = False,
     ipc_name: str = DEFAULT_IPC_NAME,
 ) -> int:
     """Launch the Vayu floating HUD, global hotkeys, and system tray daemon."""
@@ -96,37 +178,21 @@ def run_hud_app(
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName("Vayu")
 
+    if restart:
+        restart_existing_instance(server_name=ipc_name, wait_timeout_sec=2.5)
+
     # Single-instance check: wake running tray daemon instead of spawning duplicate process
     cmd_signal = "PTT" if start_ptt else "SHOW"
     if try_activate_existing_instance(cmd_signal, server_name=ipc_name):
         return 0
 
-    QLocalServer.removeServer(ipc_name)
-    ipc_server = QLocalServer(app)
-    ipc_server.listen(ipc_name)
-
     controller = VayuUIController(settings=cfg)
     hud = VayuHUD(controller)
     tray = create_tray_icon(hud, controller, cfg)
-
     hotkeys = GlobalHotkeyManager(app)
-    register_hud_hotkeys(hotkeys, hud, controller, app.quit)
-
-    def _on_ipc_connection() -> None:
-        client = ipc_server.nextPendingConnection()
-        if client is None:
-            return
-        if client.waitForReadyRead(120):
-            cmd = bytes(client.readAll()).decode("utf-8", errors="ignore").strip().upper()
-            hud.show_and_focus()
-            if cmd == "PTT":
-                controller.start_ptt_async()
-        client.close()
-        client.deleteLater()
-
-    ipc_server.newConnection.connect(_on_ipc_connection)
 
     cleaned_up = False
+    ipc_server: QLocalServer | None = None
 
     def _cleanup() -> None:
         nonlocal cleaned_up
@@ -134,10 +200,11 @@ def run_hud_app(
             return
         cleaned_up = True
         hotkeys.unregister_all()
-        try:
-            ipc_server.close()
-        except Exception:
-            pass
+        if ipc_server is not None:
+            try:
+                ipc_server.close()
+            except Exception:
+                pass
         if tray is not None:
             tray.hide()
         controller.shutdown()
@@ -146,8 +213,16 @@ def run_hud_app(
         _cleanup()
         app.quit()
 
+    ipc_server = start_ipc_server(ipc_name, hud, controller, _quit_daemon, parent=app)
+    register_hud_hotkeys(hotkeys, hud, controller, _quit_daemon)
     if tray is not None:
+        tray.setToolTip(f"Vayu — {hotkeys.format_diagnostics()}")
         tray.quit_requested.connect(_quit_daemon)
+        if hotkeys.failed:
+            tray.showMessage(
+                "Vayu Hotkey Conflict",
+                ", ".join(f"{format_hotkey_label(k)} ({v})" for k, v in hotkeys.failed.items()),
+            )
     app.aboutToQuit.connect(_cleanup)
 
     minimized = bool(cfg.HUD_START_MINIMIZED) if start_minimized is None else bool(start_minimized)

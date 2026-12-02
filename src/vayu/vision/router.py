@@ -12,6 +12,14 @@ _NEGATIVE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(?:take|save|capture)\s+(?:a\s+)?screenshot\b", re.IGNORECASE),
     re.compile(r"\b(?:how\s+does|what\s+is)\s+screen\s+resolution\b", re.IGNORECASE),
     re.compile(r"\b(?:screen\s+brightness|screen\s+recorder|screen\s+saver)\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:chat\s*box|chatbox|chat\s*bar|chatbar|input\s*box|input\s*field|text\s*box|textbox|text\s*field|prompt\s*box|compose\s*box|search\s*bar)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:rewrite|type|write|replace|rephrase|paste|draft|improve|edit|likho|badlo)\b.*\b(?:in|into)\s+(?:this\s+|the\s+|my\s+|active\s+)?(?:editor|box|bar|field)\b",
+        re.IGNORECASE,
+    ),
 )
 
 _WEBCAM_PATTERNS: tuple[re.Pattern[str], ...] = (

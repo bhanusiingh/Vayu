@@ -1,5 +1,6 @@
 """Desktop & system tool registry and built-in Windows 11 tools."""
 
+from vayu.tools.active_input import read_active_textbox, write_to_active_textbox
 from vayu.tools.browser_controller import BrowserController
 from vayu.tools.browser_profiles import (
     create_browser_profile,
@@ -30,9 +31,11 @@ __all__ = [
     "forget_fact",
     "list_browser_profiles",
     "open_in_browser",
+    "read_active_textbox",
     "recall_memory",
     "remember_fact",
     "resolve_profile_directory",
     "send_whatsapp_message",
     "web_search_snippets",
+    "write_to_active_textbox",
 ]

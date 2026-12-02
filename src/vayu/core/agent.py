@@ -41,6 +41,7 @@ _SIDE_EFFECT_TOOLS = frozenset(
         "open_website",
         "create_browser_profile",
         "write_clipboard",
+        "write_to_active_textbox",
         "send_whatsapp_message",
         "close_browser_tab",
         "create_and_write_file",
@@ -329,6 +330,7 @@ class VayuAgent:
                     "open_website",
                     "send_whatsapp_message",
                     "write_clipboard",
+                    "write_to_active_textbox",
                 ) and tool_name in executed_side_effects:
                     self.brain.add_message(
                         Message(role="tool", tool_name=tool_name, content=_DUPLICATE_SKIP_MSG)

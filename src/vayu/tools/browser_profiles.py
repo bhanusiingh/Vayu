@@ -9,6 +9,11 @@ import subprocess
 from pathlib import Path
 from urllib.parse import urlparse
 
+from vayu.tools.desktop_control import (
+    find_active_browser_window,
+    open_url_in_existing_browser_tab,
+)
+
 _BROWSER_ALIASES: dict[str, str] = {
     "chrome": "chrome",
     "google chrome": "chrome",
@@ -264,15 +269,11 @@ def list_browser_profiles(browser: str = "chrome") -> str:
 
 
 def open_in_browser(browser: str, url: str = "", profile: str = "") -> str:
-    """Launch Chrome, Brave, or Edge natively with optional Guest mode, `--profile-directory`, and URL."""
+    """Open URL in existing window of `browser`, or launch Chrome/Brave/Edge with optional profile."""
     try:
         canonical = normalize_browser_name(browser)
     except ValueError as exc:
         return f"Error: {exc}"
-
-    executable = find_browser_executable(canonical)
-    if executable is None:
-        return f"Error: {canonical.title()} executable not found on this machine."
 
     try:
         normalized_url = _normalize_optional_url(url)
@@ -280,6 +281,16 @@ def open_in_browser(browser: str, url: str = "", profile: str = "") -> str:
         return f"Error: {exc}"
 
     cleaned_profile = " ".join(profile.strip().split())
+    if normalized_url and not cleaned_profile:
+        active = find_active_browser_window(canonical)
+        if active is not None:
+            hwnd, _title, _name = active
+            if open_url_in_existing_browser_tab(hwnd, normalized_url):
+                return f"Opened tab in existing {canonical} window at {normalized_url}."
+
+    executable = find_browser_executable(canonical)
+    if executable is None:
+        return f"Error: {canonical.title()} executable not found on this machine."
     if cleaned_profile.lower() in _GUEST_ALIASES:
         argv = build_browser_launch_args(executable, url=normalized_url, guest=True)
         subprocess.Popen(

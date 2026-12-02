@@ -103,6 +103,7 @@ def test_delete_path_uses_send2trash_and_requires_confirmation(
 
 def test_browser_normalization_and_search_encoding(monkeypatch: pytest.MonkeyPatch) -> None:
     opened: list[str] = []
+    monkeypatch.setattr(browser, "find_active_browser_window", lambda *a, **kw: None)
     monkeypatch.setattr(browser.webbrowser, "open", lambda u: opened.append(u) or True)
 
     assert "https://www.youtube.com" in browser.open_website("youtube")
