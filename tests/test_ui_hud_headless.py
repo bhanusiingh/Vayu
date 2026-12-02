@@ -509,7 +509,10 @@ def test_hud_phase8_hotkey_diagnostics_capture_order_and_ipc_quit(
     if sys.platform == "win32":
         assert settings.HUD_VISION_HOTKEY in mgr.failed
         assert "Hotkey conflict:" in hud._speed_pill.text()
-        assert "Passive Vision" in hud.toolTip() or "Hotkey conflicts:" in hud.toolTip()
+        speed_hint = str(hud._speed_pill.property("vayu_hint") or "")
+        assert "Passive Vision" in speed_hint or "Hotkey conflicts:" in speed_hint
+        assert hud.toolTip() == ""
+        assert hud._speed_pill.toolTip() == ""
         # Conflict remains visible even after GPU warmup completes
         hud._on_warmup_completed(
             GpuResidencyStatus(
@@ -618,7 +621,8 @@ def test_hud_phase85_fullscreen_opt_in_click_banner_and_ollama_offline(
             margins = hud._main_layout.contentsMargins()
             assert margins.left() >= (avail.width() - theme.HUD_FULLSCREEN_MAX_CONTENT_WIDTH) // 2
         assert hud._container.property("fullscreen") == "true"
-        assert "Exit Full Screen" in hud._fullscreen_btn.toolTip()
+        assert "Exit Full Screen" in str(hud._fullscreen_btn.property("vayu_hint") or "")
+        assert hud._fullscreen_btn.toolTip() == ""
         assert len(stealth_calls) >= 1
 
         # 3. Exit Full-Screen -> restores exact compact 680px floating geometry & re-applies stealth
@@ -642,3 +646,516 @@ def test_hud_phase85_fullscreen_opt_in_click_banner_and_ollama_offline(
     finally:
         controller.shutdown()
         hud.close()
+
+
+def test_hud_phase86_zero_tooltips_inline_hints_and_shortcuts_drawer(
+    qt_app: Any,
+    tmp_path: Path,
+) -> None:
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QKeyEvent
+    from PySide6.QtWidgets import QApplication, QLabel, QWidget
+
+    from vayu.config import Settings
+    from vayu.ui import theme
+    from vayu.ui.controller import VayuUIController
+    from vayu.ui.hud import VayuHUD
+    from vayu.ui.markdown_blocks import CodeBlockCard
+
+    settings = Settings(
+        MEMORY_ENABLED=False,
+        MEMORY_DB_PATH=str(tmp_path / "mem.db"),
+    )
+    controller = VayuUIController(
+        settings=settings,
+        agent=_Phase75FakeAgent(),  # type: ignore[arg-type]
+        stt=_Phase75FakeSTT(),  # type: ignore[arg-type]
+        tts=_Phase75FakeTTS(),  # type: ignore[arg-type]
+        check_vram_fn=lambda *_a: None,  # type: ignore[return-value]
+    )
+    hud = VayuHUD(controller)
+    hud.show()
+    qt_app.processEvents()
+
+    try:
+        # 1. Collapsed by default: shortcuts closed, compact bar keeps footer visible with no inline hint active
+        assert hud.is_shortcuts_open is False
+        assert hud._shortcuts_card.isHidden() is True
+        assert hud.height() < 100
+        assert hud._footer_widget.isHidden() is False
+        assert hud.is_inline_hint_visible is False
+        assert hud._clear_btn.isHidden() is True
+
+        # 2. Zero native Qt toolTip strings anywhere on HUD or child widgets
+        assert hud.toolTip() == ""
+        for widget in hud.findChildren(QWidget):
+            assert widget.toolTip() == ""
+
+        # 3. Dynamically render a code card and verify ToolTip events are hard-blocked everywhere
+        hud._on_user_submitted("show code")
+        hud._on_stream_delta("```python\nx = 1\n```")
+        hud._on_turn_finished({"used_fast_path": False, "latency_ms": 12.0})
+        qt_app.processEvents()
+
+        code_cards = hud.findChildren(CodeBlockCard)
+        assert len(code_cards) == 1
+        assert hud._clear_btn.isHidden() is False
+
+        for target in (
+            hud,
+            hud._ptt_btn,
+            hud._screen_btn,
+            hud._help_btn,
+            hud._stealth_pill,
+            code_cards[0],
+        ):
+            assert target.toolTip() == ""
+            assert QApplication.sendEvent(target, QEvent(QEvent.Type.ToolTip)) is True
+
+        # Clear history back to compact bar before checking 0px inline hint jump
+        hud._on_history_cleared()
+        qt_app.processEvents()
+        assert hud._clear_btn.isHidden() is True
+        assert hud.height() < 100
+        compact_h = hud.height()
+
+        # 4. Inline hover hints show inside footer bar with zero layout height jump
+        QApplication.sendEvent(hud._ptt_btn, QEvent(QEvent.Type.Enter))
+        qt_app.processEvents()
+        assert hud.is_inline_hint_visible is True
+        assert "Push-to-Talk" in hud._inline_hint_label.text()
+        assert hud.height() == compact_h
+
+        QApplication.sendEvent(hud._ptt_btn, QEvent(QEvent.Type.Leave))
+        qt_app.processEvents()
+        assert hud.is_inline_hint_visible is False
+        assert hud._inline_hint_label.text() == ""
+        assert hud.height() == compact_h
+
+        QApplication.sendEvent(hud._stealth_pill, QEvent(QEvent.Type.Enter))
+        qt_app.processEvents()
+        assert hud.is_inline_hint_visible is True
+        assert "Stealth" in hud._inline_hint_label.text()
+        assert hud.height() == compact_h
+
+        QApplication.sendEvent(hud._stealth_pill, QEvent(QEvent.Type.Leave))
+        qt_app.processEvents()
+        assert hud.is_inline_hint_visible is False
+
+        # 5. Embedded Shortcuts Drawer opens/closes via ? button, F1, and Esc + updates status dots
+        hud._help_btn.click()
+        qt_app.processEvents()
+        assert hud.is_shortcuts_open is True
+        assert hud._shortcuts_card.isHidden() is False
+        assert hud.height() > compact_h
+        drawer_labels = [lbl.text() for lbl in hud._shortcuts_card.findChildren(QLabel)]
+        joined = "\n".join(drawer_labels)
+        for expected in (
+            "Show / Hide HUD",
+            "Push-to-Talk",
+            "Passive Screen Vision",
+            "Click-Through Pass-Through",
+            "Opacity Up / Down",
+            "Panic Hide",
+            "Quit Vayu",
+            "Full-Screen Workspace",
+            "Stop Speech / Hide",
+        ):
+            assert expected in joined
+
+        # Conflict diagnostics flip Vision dot to Amber while leaving HUD dot Emerald
+        hud.set_hotkey_diagnostics(
+            registered={settings.HUD_HOTKEY: "Show / Hide HUD"},
+            failed={settings.HUD_VISION_HOTKEY: "Already registered"},
+        )
+        qt_app.processEvents()
+        hud_dot = next(dot for keys, dot in hud._shortcut_dots if settings.HUD_HOTKEY in keys)
+        vision_dot = next(dot for keys, dot in hud._shortcut_dots if settings.HUD_VISION_HOTKEY in keys)
+        assert theme.STATUS_EMERALD in hud_dot.styleSheet()
+        assert theme.STATUS_AMBER in vision_dot.styleSheet()
+
+        # Esc closes drawer without hiding HUD and restores compact height
+        esc_ev = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
+        hud.keyPressEvent(esc_ev)
+        qt_app.processEvents()
+        assert hud.is_shortcuts_open is False
+        assert hud.isVisible() is True
+        assert hud.height() == compact_h
+
+        # F1 toggles Shortcuts Drawer open and closed cleanly
+        f1_open = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_F1, Qt.KeyboardModifier.NoModifier)
+        hud.keyPressEvent(f1_open)
+        qt_app.processEvents()
+        assert hud.is_shortcuts_open is True
+
+        f1_close = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_F1, Qt.KeyboardModifier.NoModifier)
+        hud.keyPressEvent(f1_close)
+        qt_app.processEvents()
+        assert hud.is_shortcuts_open is False
+        assert hud.height() == compact_h
+    finally:
+        controller.shutdown()
+        hud.close()
+
+
+def test_hud_phase87_centered_spawn_free_drag_reset_and_remember(
+    qt_app: Any,
+    tmp_path: Path,
+) -> None:
+    from PySide6.QtCore import QEvent, QPoint, QPointF, QPropertyAnimation, Qt
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtWidgets import QWidget
+
+    from vayu.config import Settings
+    from vayu.ui.controller import VayuUIController
+    from vayu.ui.hud import VayuHUD
+
+    # 1. Default HUD_OPEN_POSITION="center", HUD_DRAGGABLE=True, HUD_RESET_POSITION_ON_SHOW=True
+    settings = Settings(
+        MEMORY_ENABLED=False,
+        MEMORY_DB_PATH=str(tmp_path / "mem.db"),
+        HUD_OPEN_POSITION="center",
+        HUD_DRAGGABLE=True,
+        HUD_RESET_POSITION_ON_SHOW=True,
+        HUD_ANIMATION_ENABLED=True,
+        HUD_ANIMATION_WAVE_ENABLED=True,
+    )
+    controller = VayuUIController(
+        settings=settings,
+        agent=_Phase75FakeAgent(),  # type: ignore[arg-type]
+        stt=_Phase75FakeSTT(),  # type: ignore[arg-type]
+        tts=_Phase75FakeTTS(),  # type: ignore[arg-type]
+        check_vram_fn=lambda *_a: None,  # type: ignore[return-value]
+    )
+    hud = VayuHUD(controller)
+    try:
+        hud.show_and_focus()
+        _pump_until(
+            qt_app,
+            lambda: hud._pos_anim.state() != QPropertyAnimation.State.Running,
+            timeout_sec=1.5,
+        )
+        screen = hud._resolve_active_screen()
+        assert screen is not None
+        avail = screen.availableGeometry()
+        expected_center = QPoint(
+            avail.x() + (avail.width() - hud.width()) // 2,
+            avail.y() + (avail.height() - hud.height()) // 2,
+        )
+        assert hud.pos() == expected_center
+
+        # Clicking over interactive _input or button must NOT start a drag
+        input_pt = QPointF(hud._input.geometry().center())
+        press_input = QMouseEvent(
+            QEvent.Type.MouseButtonPress,
+            input_pt,
+            QPointF(hud.mapToGlobal(input_pt.toPoint())),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        hud.mousePressEvent(press_input)
+        assert hud._drag_offset is None
+
+        # Grabbing non-interactive bar moves HUD smoothly and preserves position while open
+        grab_local = QPointF(hud._orb.geometry().center())
+        start_global = QPointF(hud.mapToGlobal(grab_local.toPoint()))
+        hud.mousePressEvent(
+            QMouseEvent(
+                QEvent.Type.MouseButtonPress,
+                grab_local,
+                start_global,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert hud._drag_offset is not None
+        hud.mouseMoveEvent(
+            QMouseEvent(
+                QEvent.Type.MouseMove,
+                grab_local,
+                start_global + QPointF(90.0, 55.0),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        hud.mouseReleaseEvent(
+            QMouseEvent(
+                QEvent.Type.MouseButtonRelease,
+                grab_local,
+                start_global + QPointF(90.0, 55.0),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        dragged_pos = hud.pos()
+        assert dragged_pos != expected_center
+        assert hud._user_dragged is True
+        assert hud._user_repositioned is True
+
+        # Expanding turns while open must keep dragged top-left anchor stable
+        hud._on_user_submitted("drag test")
+        qt_app.processEvents()
+        assert hud.pos() == dragged_pos
+
+        # Re-summon from hidden with HUD_RESET_POSITION_ON_SHOW=True re-centers cleanly
+        hud._on_history_cleared()
+        hud.hide_to_tray()
+        hud.show_and_focus()
+        _pump_until(
+            qt_app,
+            lambda: hud._pos_anim.state() != QPropertyAnimation.State.Running,
+            timeout_sec=1.5,
+        )
+        assert hud.pos() == expected_center
+
+        # Drag must be ignored when click-through or fullscreen is active
+        hud.toggle_click_through()
+        pos_before_blocked = hud.pos()
+        g_pt = QPointF(hud.mapToGlobal(grab_local.toPoint()))
+        hud.mousePressEvent(
+            QMouseEvent(
+                QEvent.Type.MouseButtonPress,
+                grab_local,
+                g_pt,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        hud.mouseMoveEvent(
+            QMouseEvent(
+                QEvent.Type.MouseMove,
+                grab_local,
+                g_pt + QPointF(70.0, 40.0),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert hud.pos() == pos_before_blocked
+        hud.toggle_click_through()
+
+        assert hud.toggle_fullscreen() is True
+        fs_pos = hud.pos()
+        hud.mousePressEvent(
+            QMouseEvent(
+                QEvent.Type.MouseButtonPress,
+                grab_local,
+                g_pt,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        hud.mouseMoveEvent(
+            QMouseEvent(
+                QEvent.Type.MouseMove,
+                grab_local,
+                g_pt + QPointF(50.0, 50.0),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert hud.pos() == fs_pos
+        assert hud.toggle_fullscreen() is False
+
+        # HUD_DRAGGABLE=False blocks drag cleanly
+        settings.HUD_DRAGGABLE = False
+        hud._sync_drag_cursor()
+        assert hud.cursor().shape() == Qt.CursorShape.ArrowCursor
+        no_drag_pos = hud.pos()
+        hud.mousePressEvent(
+            QMouseEvent(
+                QEvent.Type.MouseButtonPress,
+                grab_local,
+                g_pt,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        hud.mouseMoveEvent(
+            QMouseEvent(
+                QEvent.Type.MouseMove,
+                grab_local,
+                g_pt + QPointF(40.0, 40.0),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert hud.pos() == no_drag_pos
+    finally:
+        controller.shutdown()
+        hud.close()
+
+    # 2. HUD_OPEN_POSITION="remember" preserves dragged position across hide/show
+    remember_settings = Settings(
+        MEMORY_ENABLED=False,
+        MEMORY_DB_PATH=str(tmp_path / "mem2.db"),
+        HUD_OPEN_POSITION="remember",
+        HUD_ANIMATION_ENABLED=False,
+    )
+    ctrl_rem = VayuUIController(
+        settings=remember_settings,
+        agent=_Phase75FakeAgent(),  # type: ignore[arg-type]
+        stt=_Phase75FakeSTT(),  # type: ignore[arg-type]
+        tts=_Phase75FakeTTS(),  # type: ignore[arg-type]
+        check_vram_fn=lambda *_a: None,  # type: ignore[return-value]
+    )
+    hud_rem = VayuHUD(ctrl_rem)
+    try:
+        hud_rem.show_and_focus()
+        grab = QPointF(hud_rem._orb.geometry().center())
+        sg = QPointF(hud_rem.mapToGlobal(grab.toPoint()))
+        hud_rem.mousePressEvent(
+            QMouseEvent(
+                QEvent.Type.MouseButtonPress,
+                grab,
+                sg,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        hud_rem.mouseMoveEvent(
+            QMouseEvent(
+                QEvent.Type.MouseMove,
+                grab,
+                sg + QPointF(65.0, -45.0),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        hud_rem.mouseReleaseEvent(
+            QMouseEvent(
+                QEvent.Type.MouseButtonRelease,
+                grab,
+                sg + QPointF(65.0, -45.0),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        saved_spot = hud_rem.pos()
+        hud_rem.hide_to_tray()
+        hud_rem.show_and_focus()
+        assert hud_rem.pos() == saved_spot
+    finally:
+        ctrl_rem.shutdown()
+        hud_rem.close()
+
+    # 3. HUD_OPEN_POSITION="top_center" docks at top-center +28px
+    top_settings = Settings(
+        MEMORY_ENABLED=False,
+        MEMORY_DB_PATH=str(tmp_path / "mem3.db"),
+        HUD_OPEN_POSITION="top_center",
+        HUD_ANIMATION_ENABLED=False,
+    )
+    ctrl_top = VayuUIController(
+        settings=top_settings,
+        agent=_Phase75FakeAgent(),  # type: ignore[arg-type]
+        stt=_Phase75FakeSTT(),  # type: ignore[arg-type]
+        tts=_Phase75FakeTTS(),  # type: ignore[arg-type]
+        check_vram_fn=lambda *_a: None,  # type: ignore[return-value]
+    )
+    hud_top = VayuHUD(ctrl_top)
+    try:
+        hud_top.show_and_focus()
+        scr = hud_top._resolve_active_screen()
+        assert scr is not None
+        assert hud_top.y() == scr.availableGeometry().y() + 28
+        for w in hud_top.findChildren(QWidget):
+            assert w.toolTip() == ""
+    finally:
+        ctrl_top.shutdown()
+        hud_top.close()
+
+
+def test_hud_phase87_summon_animation_panic_hide_and_reduced_motion(
+    qt_app: Any,
+    tmp_path: Path,
+) -> None:
+    from PySide6.QtCore import QPropertyAnimation
+    from PySide6.QtWidgets import QWidget
+
+    from vayu.config import Settings
+    from vayu.ui.controller import VayuUIController
+    from vayu.ui.hud import VayuHUD
+
+    fake_tts = _Phase75FakeTTS()
+    settings = Settings(
+        MEMORY_ENABLED=False,
+        MEMORY_DB_PATH=str(tmp_path / "mem_anim.db"),
+        HUD_ANIMATION_ENABLED=True,
+        HUD_ANIMATION_WAVE_ENABLED=True,
+        HUD_OPACITY=0.96,
+    )
+    controller = VayuUIController(
+        settings=settings,
+        agent=_Phase75FakeAgent(),  # type: ignore[arg-type]
+        stt=_Phase75FakeSTT(),  # type: ignore[arg-type]
+        tts=fake_tts,  # type: ignore[arg-type]
+        check_vram_fn=lambda *_a: None,  # type: ignore[return-value]
+    )
+    hud = VayuHUD(controller)
+    try:
+        hud.show_and_focus()
+        assert hud.isVisible() is True
+        assert hud._opacity_anim.state() == QPropertyAnimation.State.Running
+        assert hud._pos_anim.state() == QPropertyAnimation.State.Running
+        assert hud._rim_glow.is_active is True
+        assert hud._wave_overlay.is_active is True
+        assert hud._wave_overlay.isVisible() is True
+        assert hud._wave_overlay.toolTip() == ""
+
+        # Panic hide cancels all animations and hides both HUD & wave overlay immediately
+        hud.panic_hide()
+        assert hud.isVisible() is False
+        assert hud._opacity_anim.state() != QPropertyAnimation.State.Running
+        assert hud._pos_anim.state() != QPropertyAnimation.State.Running
+        assert hud._rim_glow.is_active is False
+        assert hud._wave_overlay.is_active is False
+        assert hud._wave_overlay.isVisible() is False
+        assert fake_tts.stopped >= 1
+    finally:
+        controller.shutdown()
+        hud.close()
+
+    # Reduced motion (HUD_ANIMATION_ENABLED=False) skips animations & wave overlay cleanly
+    rm_settings = Settings(
+        MEMORY_ENABLED=False,
+        MEMORY_DB_PATH=str(tmp_path / "mem_rm.db"),
+        HUD_ANIMATION_ENABLED=False,
+        HUD_ANIMATION_WAVE_ENABLED=True,
+        HUD_OPACITY=0.92,
+    )
+    ctrl_rm = VayuUIController(
+        settings=rm_settings,
+        agent=_Phase75FakeAgent(),  # type: ignore[arg-type]
+        stt=_Phase75FakeSTT(),  # type: ignore[arg-type]
+        tts=_Phase75FakeTTS(),  # type: ignore[arg-type]
+        check_vram_fn=lambda *_a: None,  # type: ignore[return-value]
+    )
+    hud_rm = VayuHUD(ctrl_rm)
+    try:
+        hud_rm.show_and_focus()
+        assert hud_rm.isVisible() is True
+        assert hud_rm._opacity_anim.state() != QPropertyAnimation.State.Running
+        assert hud_rm._pos_anim.state() != QPropertyAnimation.State.Running
+        assert hud_rm._rim_glow.is_active is False
+        assert hud_rm._wave_overlay.is_active is False
+        assert hud_rm._wave_overlay.isVisible() is False
+        assert hud_rm.windowOpacity() == pytest.approx(0.92, abs=0.02)
+        assert hud_rm.toolTip() == ""
+        for w in hud_rm.findChildren(QWidget):
+            assert w.toolTip() == ""
+    finally:
+        ctrl_rm.shutdown()
+        hud_rm.close()

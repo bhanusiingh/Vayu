@@ -6,7 +6,7 @@ import math
 from typing import Literal
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QRadialGradient
+from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap, QRadialGradient
 from PySide6.QtWidgets import QWidget
 
 from vayu.ui import theme
@@ -151,6 +151,26 @@ def render_vector_pixmap(
         painter.drawLine(QPointF(s * 0.24, s * 0.56), QPointF(s * 0.44, s * 0.56))
         painter.drawLine(QPointF(s * 0.44, s * 0.56), QPointF(s * 0.44, s * 0.76))
         painter.drawLine(QPointF(s * 0.44, s * 0.56), QPointF(s * 0.22, s * 0.78))
+
+    elif name == "help":
+        # Crisp circle + '?' vector glyph (zero emoji / native font fallback)
+        painter.drawEllipse(QPointF(s * 0.50, s * 0.50), s * 0.36, s * 0.36)
+        path = QPainterPath()
+        path.moveTo(QPointF(s * 0.38, s * 0.38))
+        path.cubicTo(
+            QPointF(s * 0.38, s * 0.24),
+            QPointF(s * 0.62, s * 0.24),
+            QPointF(s * 0.62, s * 0.37),
+        )
+        path.cubicTo(
+            QPointF(s * 0.62, s * 0.46),
+            QPointF(s * 0.50, s * 0.47),
+            QPointF(s * 0.50, s * 0.56),
+        )
+        painter.drawPath(path)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(c)
+        painter.drawEllipse(QPointF(s * 0.50, s * 0.69), s * 0.055, s * 0.055)
 
     painter.end()
     return pixmap

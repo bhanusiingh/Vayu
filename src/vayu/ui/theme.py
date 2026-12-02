@@ -244,6 +244,34 @@ def build_hud_stylesheet() -> str:
         font-size: 11px;
         padding: 2px 7px;
     }}
+    QLabel#VayuInlineHint {{
+        color: {TEXT_SECONDARY};
+        font-size: 11.5px;
+        padding: 1px 4px;
+    }}
+    QFrame#VayuShortcutsCard {{
+        background-color: {BG_ELEVATED};
+        border: 1px solid {BORDER_SUBTLE};
+        border-radius: 10px;
+    }}
+    QLabel#VayuShortcutsTitle {{
+        color: {TEXT_PRIMARY};
+        font-size: 11.5px;
+        font-weight: 600;
+    }}
+    QLabel#VayuKeycapPill {{
+        background-color: {BG_HOVER};
+        color: {TEXT_PRIMARY};
+        border: 1px solid {BORDER_SUBTLE};
+        border-radius: 5px;
+        font-family: "{FONT_MONO}", "{FONT_MONO_FALLBACK}", monospace;
+        font-size: 11px;
+        padding: 2px 6px;
+    }}
+    QLabel#VayuShortcutDesc {{
+        color: {TEXT_SECONDARY};
+        font-size: 11.5px;
+    }}
     QPushButton#VayuClearBtn {{
         background: transparent;
         border: 1px solid {BORDER_SUBTLE};

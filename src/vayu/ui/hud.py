@@ -2,10 +2,23 @@
 
 from __future__ import annotations
 
+import weakref
 from typing import Any
 
-from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer
+from PySide6.QtCore import (
+    QEasingCurve,
+    QEvent,
+    QObject,
+    QPoint,
+    QPropertyAnimation,
+    QRect,
+    QSize,
+    Qt,
+    QTimer,
+)
+from shiboken6 import isValid as _qt_is_valid
 from PySide6.QtGui import (
+    QCloseEvent,
     QColor,
     QCursor,
     QGuiApplication,
@@ -13,11 +26,14 @@ from PySide6.QtGui import (
     QKeyEvent,
     QKeySequence,
     QMouseEvent,
+    QPainter,
+    QPaintEvent,
     QShortcut,
     QShowEvent,
 )
 from PySide6.QtWidgets import (
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -33,6 +49,7 @@ from vayu.tools.desktop_control import (
     register_own_hwnd,
 )
 from vayu.ui import theme
+from vayu.ui.animations import RimGlowController, VayuWaveOverlay
 from vayu.ui.controller import VayuUIController
 from vayu.ui.hotkeys import format_hotkey_label
 from vayu.ui.icons import VayuStateOrb, render_vector_icon
@@ -182,8 +199,73 @@ class _TurnDisplayWidget(QWidget):
             widget.deleteLater()
 
 
+class _SuppressNativeTooltipFilter(QObject):
+    """Intercept all native Qt `ToolTip` popups on HUD widgets and drive inline hover hints."""
+
+    def __init__(self, hud: VayuHUD) -> None:
+        super().__init__(hud)
+        self._hud_ref: weakref.ref[VayuHUD] = weakref.ref(hud)
+        self._watched: weakref.WeakSet[QObject] = weakref.WeakSet()
+
+    def mark_watched(self, obj: QObject) -> None:
+        self._watched.add(obj)
+
+    def is_watched(self, obj: QObject) -> bool:
+        return obj in self._watched
+
+    def _is_hud_widget(self, hud: VayuHUD, obj: QObject) -> bool:
+        if obj is hud:
+            return True
+        if isinstance(obj, QWidget):
+            return obj.window() is hud or hud.isAncestorOf(obj)
+        return False
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+        try:
+            hud = self._hud_ref()
+            if hud is None or not _qt_is_valid(hud) or not _qt_is_valid(watched):
+                return False
+            if not self._is_hud_widget(hud, watched):
+                return False
+            ev_type = event.type()
+            if ev_type == QEvent.Type.ToolTip:
+                return True
+            if ev_type == QEvent.Type.ChildAdded:
+                child = event.child() if hasattr(event, "child") else None
+                if isinstance(child, QWidget) and _qt_is_valid(child) and child not in self._watched:
+                    hud._install_filter_on_tree(child)
+            elif ev_type == QEvent.Type.Enter and isinstance(watched, QWidget):
+                hint = watched.property("vayu_hint")
+                if isinstance(hint, str) and hint:
+                    hud._show_inline_hint(hint)
+            elif ev_type == QEvent.Type.Leave and isinstance(watched, QWidget):
+                if watched.property("vayu_hint"):
+                    hud._clear_inline_hint()
+            return False
+        except RuntimeError:
+            return False
+
+
+class _HudRimFrame(QFrame):
+    """Rounded HUD container that paints stealth-protected luminous rim glow along its perimeter."""
+
+    def __init__(self, rim_glow: RimGlowController, parent: QWidget) -> None:
+        super().__init__(parent)
+        self._rim_glow = rim_glow
+
+    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
+        super().paintEvent(event)
+        if self._rim_glow.is_active:
+            painter = QPainter(self)
+            is_full = self.property("fullscreen") == "true"
+            is_opaque = self.property("opaque_fallback") == "true"
+            radius = 0.0 if (is_full or is_opaque) else float(theme.HUD_CORNER_RADIUS)
+            self._rim_glow.paint_rim(painter, self.rect(), radius=radius)
+            painter.end()
+
+
 class VayuHUD(QWidget):
-    """Frameless top-center dark HUD with progressive disclosure and inline confirmations."""
+    """Frameless floating dark HUD with progressive disclosure and luminous stealth summon."""
 
     def __init__(
         self,
@@ -197,11 +279,19 @@ class VayuHUD(QWidget):
         self._pending_confirm_id: str | None = None
         self._turns: list[_TurnDisplayWidget] = []
         self._drag_offset: QPoint | None = None
+        self._user_dragged = False
         self._user_repositioned = False
+        self._last_drag_pos: QPoint | None = None
         self._was_visible_before_capture = False
         self._is_fullscreen = False
+        self._is_shortcuts_open = False
         self._compact_geometry: QRect | None = None
         self._click_banner_active = False
+        self._shortcut_dots: list[tuple[tuple[str, ...], QLabel]] = []
+        self._hotkey_diagnostics: dict[str, dict[str, str]] = {
+            "registered": {},
+            "failed": {},
+        }
 
         self.setObjectName("VayuHudRoot")
         self.setWindowTitle(str(self.controller.settings.HUD_STEALTH_WINDOW_TITLE))
@@ -218,6 +308,16 @@ class VayuHUD(QWidget):
         self._topmost_timer = QTimer(self)
         self._topmost_timer.setInterval(2000)
         self._topmost_timer.timeout.connect(self._on_topmost_tick)
+
+        self._rim_glow = RimGlowController(self)
+        self._wave_overlay = VayuWaveOverlay()
+        self._opacity_anim = QPropertyAnimation(self, b"windowOpacity", self)
+        self._opacity_anim.setDuration(220)
+        self._opacity_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._pos_anim = QPropertyAnimation(self, b"pos", self)
+        self._pos_anim.setDuration(220)
+        self._pos_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
         self.setFixedWidth(theme.HUD_WIDTH)
         self.setStyleSheet(theme.build_hud_stylesheet())
 
@@ -225,13 +325,14 @@ class VayuHUD(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        self._container = QFrame(self)
+        self._container = _HudRimFrame(self._rim_glow, self)
         self._container.setObjectName("VayuHudContainer")
+        self._rim_glow.redraw_requested.connect(self._container.update)
         outer.addWidget(self._container)
 
         main_layout = QVBoxLayout(self._container)
-        main_layout.setContentsMargins(14, 10, 12, 10)
-        main_layout.setSpacing(8)
+        main_layout.setContentsMargins(14, 8, 12, 8)
+        main_layout.setSpacing(5)
         self._main_layout = main_layout
 
         # --- Compact Top Bar ---
@@ -243,41 +344,69 @@ class VayuHUD(QWidget):
         top_bar.addWidget(self._orb)
 
         ptt_hint = format_hotkey_label(self.controller.settings.HUD_PTT_HOTKEY)
+        vision_hint = format_hotkey_label(self.controller.settings.HUD_VISION_HOTKEY)
+        hide_hint = format_hotkey_label(self.controller.settings.HUD_HOTKEY)
+
         self._input = QLineEdit(self._container)
         self._input.setObjectName("VayuCommandInput")
         self._input.setPlaceholderText(f"Ask Vayu, run a command, or press {ptt_hint} to speak...")
         self._input.returnPressed.connect(self._on_input_submit)
         top_bar.addWidget(self._input, 1)
 
-        self._ptt_btn = self._make_icon_btn("mic", f"Push-to-Talk ({ptt_hint})", theme.ACCENT_CYAN)
+        self._ptt_btn = self._make_icon_btn(
+            "mic",
+            f"Push-to-Talk · {ptt_hint}",
+            theme.ACCENT_CYAN,
+        )
         self._ptt_btn.clicked.connect(self.controller.start_ptt_async)
         top_bar.addWidget(self._ptt_btn)
 
         self._hands_free_btn = self._make_icon_btn(
-            "waveform", "Toggle Hands-Free Wake Word", theme.TEXT_SECONDARY, checkable=True
+            "waveform",
+            "Hands-Free Wake Word · Toggle",
+            theme.TEXT_SECONDARY,
+            checkable=True,
         )
         self._hands_free_btn.clicked.connect(self.controller.toggle_hands_free)
         top_bar.addWidget(self._hands_free_btn)
 
         self._screen_btn = self._make_icon_btn(
-            "screen", "Capture Screen (Hold Shift for HD 1280px)", theme.TEXT_SECONDARY
+            "screen",
+            f"Screen Vision · {vision_hint} (Shift = HD)",
+            theme.TEXT_SECONDARY,
         )
         self._screen_btn.clicked.connect(self._on_screen_btn_clicked)
         top_bar.addWidget(self._screen_btn)
 
         self._deep_btn = self._make_icon_btn(
-            "brain", "Toggle Deep Think Mode (/deep)", theme.TEXT_SECONDARY, checkable=True
+            "brain",
+            "Deep Think Mode · /deep",
+            theme.TEXT_SECONDARY,
+            checkable=True,
         )
         self._deep_btn.clicked.connect(self._on_toggle_deep)
         top_bar.addWidget(self._deep_btn)
 
-        self._stop_btn = self._make_icon_btn("stop", "Mute / Stop Speech (Esc)", theme.TEXT_MUTED)
+        self._stop_btn = self._make_icon_btn(
+            "stop",
+            "Stop Speech · Esc",
+            theme.TEXT_MUTED,
+        )
         self._stop_btn.clicked.connect(self.controller.stop_speaking)
         top_bar.addWidget(self._stop_btn)
 
+        self._help_btn = self._make_icon_btn(
+            "help",
+            "Shortcuts Panel · F1",
+            theme.TEXT_SECONDARY,
+            checkable=True,
+        )
+        self._help_btn.clicked.connect(self.toggle_shortcuts)
+        top_bar.addWidget(self._help_btn)
+
         self._fullscreen_btn = self._make_icon_btn(
             "maximize",
-            "Full-Screen Workspace (F11)",
+            "Full Screen · F11",
             theme.TEXT_SECONDARY,
         )
         self._fullscreen_btn.clicked.connect(self.toggle_fullscreen)
@@ -285,7 +414,7 @@ class VayuHUD(QWidget):
 
         self._hide_btn = self._make_icon_btn(
             "hide",
-            f"Minimize to Tray ({format_hotkey_label(self.controller.settings.HUD_HOTKEY)})",
+            f"Hide HUD · {hide_hint}",
             theme.TEXT_SECONDARY,
         )
         self._hide_btn.clicked.connect(self.hide_to_tray)
@@ -302,6 +431,10 @@ class VayuHUD(QWidget):
         self._fullscreen_shortcut = QShortcut(QKeySequence(Qt.Key.Key_F11), self)
         self._fullscreen_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self._fullscreen_shortcut.activated.connect(self.toggle_fullscreen)
+
+        self._shortcuts_shortcut = QShortcut(QKeySequence(Qt.Key.Key_F1), self)
+        self._shortcuts_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._shortcuts_shortcut.activated.connect(self.toggle_shortcuts)
 
         # --- Expandable Conversation Section ---
         self._body_divider = QFrame(self._container)
@@ -325,6 +458,11 @@ class VayuHUD(QWidget):
         self._scroll.setWidget(self._body_content)
         self._scroll.hide()
         main_layout.addWidget(self._scroll, 1)
+
+        # --- Embedded Shortcuts Drawer (100% inside stealth HWND, default collapsed) ---
+        self._shortcuts_card = self._build_shortcuts_card()
+        self._shortcuts_card.hide()
+        main_layout.addWidget(self._shortcuts_card)
 
         # --- Modal-Free Inline Confirmation Card ---
         self._confirm_card = QFrame(self._container)
@@ -360,23 +498,56 @@ class VayuHUD(QWidget):
         self._confirm_card.hide()
         main_layout.addWidget(self._confirm_card)
 
-        # --- 1-Line Bottom Telemetry Strip ---
+        # --- 1-Line Bottom Telemetry Strip & Zero-Jump Inline Hover Hint Bar ---
         self._footer_widget = QWidget(self._container)
-        f_layout = QHBoxLayout(self._footer_widget)
-        f_layout.setContentsMargins(0, 2, 0, 0)
+        self._footer_widget.setFixedHeight(22)
+        footer_outer = QHBoxLayout(self._footer_widget)
+        footer_outer.setContentsMargins(0, 0, 0, 0)
+        footer_outer.setSpacing(6)
+
+        footer_stage = QWidget(self._footer_widget)
+        stage_grid = QGridLayout(footer_stage)
+        stage_grid.setContentsMargins(0, 0, 0, 0)
+        stage_grid.setSpacing(0)
+
+        self._telemetry_page = QWidget(footer_stage)
+        f_layout = QHBoxLayout(self._telemetry_page)
+        f_layout.setContentsMargins(0, 0, 0, 0)
         f_layout.setSpacing(6)
 
-        self._model_pill = self._make_telemetry_pill(f"Model: {self.controller.settings.MODEL_NAME}")
-        self._gpu_pill = self._make_telemetry_pill("GPU: warming...", theme.STATUS_AMBER)
-        self._speed_pill = self._make_telemetry_pill("Ready")
+        self._model_pill = self._make_telemetry_pill(
+            f"Model: {self.controller.settings.MODEL_NAME}",
+            hint="Active Ollama Model · Local RTX 4050",
+        )
+        self._gpu_pill = self._make_telemetry_pill(
+            "GPU: warming...",
+            theme.STATUS_AMBER,
+            hint="VRAM Residency · Ollama /api/ps",
+        )
+        self._speed_pill = self._make_telemetry_pill(
+            "Ready",
+            hint="Inference Speed & Hotkey Status",
+        )
         voice_label = "Voice: Silent" if self.controller.is_silent_stealth else "Voice: Off"
-        self._voice_pill = self._make_telemetry_pill(voice_label)
+        self._voice_pill = self._make_telemetry_pill(
+            voice_label,
+            hint="Voice Input / TTS Output State",
+        )
         stealth_on = bool(self.controller.settings.HUD_STEALTH_CAPTURE)
         self._stealth_pill = self._make_telemetry_pill(
             "Stealth: Pending" if stealth_on else "Stealth: Off",
             theme.TEXT_SECONDARY,
+            hint=(
+                "Stealth ON · Excluded From Screen Capture"
+                if stealth_on
+                else "Stealth Off · Capture Exclusion Disabled"
+            ),
         )
-        self._passthrough_pill = self._make_telemetry_pill("Pass-Through", theme.ACCENT_CYAN)
+        self._passthrough_pill = self._make_telemetry_pill(
+            "Pass-Through",
+            theme.ACCENT_CYAN,
+            hint=f"Pass-Through ON · {format_hotkey_label(self.controller.settings.HUD_CLICK_THROUGH_HOTKEY)}",
+        )
         self._passthrough_pill.hide()
 
         f_layout.addWidget(self._model_pill)
@@ -387,18 +558,41 @@ class VayuHUD(QWidget):
         f_layout.addWidget(self._passthrough_pill)
         f_layout.addStretch(1)
 
+        self._hint_page = QWidget(footer_stage)
+        self._hint_page.setObjectName("VayuHintPage")
+        self._hint_page.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._hint_page.setStyleSheet(f"background-color: {theme.BG_PRIMARY};")
+        h_layout = QHBoxLayout(self._hint_page)
+        h_layout.setContentsMargins(0, 0, 0, 0)
+        h_layout.setSpacing(6)
+        hint_dot = QLabel("●", self._hint_page)
+        hint_dot.setStyleSheet(f"color: {theme.ACCENT_CYAN}; font-size: 9px;")
+        self._inline_hint_label = QLabel("", self._hint_page)
+        self._inline_hint_label.setObjectName("VayuInlineHint")
+        h_layout.addWidget(hint_dot)
+        h_layout.addWidget(self._inline_hint_label, 1)
+        self._hint_page.hide()
+
+        stage_grid.addWidget(self._telemetry_page, 0, 0)
+        stage_grid.addWidget(self._hint_page, 0, 0)
+        footer_outer.addWidget(footer_stage, 1)
+
         self._clear_btn = QPushButton("Clear", self._footer_widget)
         self._clear_btn.setObjectName("VayuClearBtn")
         self._clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._set_inline_hint_prop(self._clear_btn, "Clear Conversation History")
         self._clear_btn.clicked.connect(self.controller.clear_history)
-        f_layout.addWidget(self._clear_btn)
+        self._clear_btn.hide()
+        footer_outer.addWidget(self._clear_btn)
 
-        self._footer_widget.hide()
         main_layout.addWidget(self._footer_widget)
 
+        self._tooltip_filter = _SuppressNativeTooltipFilter(self)
+        self._install_zero_leak_filters()
+        self._sync_drag_cursor()
         self._wire_signals()
         self._sync_hud_height(expanded=False)
-        self._position_top_center()
+        self._position_for_show(fresh_show=True)
 
     @property
     def is_expanded(self) -> bool:
@@ -409,13 +603,152 @@ class VayuHUD(QWidget):
         return self._is_fullscreen
 
     @property
+    def is_shortcuts_open(self) -> bool:
+        return self._is_shortcuts_open
+
+    @property
+    def is_inline_hint_visible(self) -> bool:
+        return not self._hint_page.isHidden()
+
+    @property
     def turns(self) -> list[_TurnDisplayWidget]:
         return self._turns
+
+    def _set_inline_hint_prop(self, widget: QWidget, hint: str) -> None:
+        widget.setProperty("vayu_hint", hint)
+
+    def _show_inline_hint(self, hint: str) -> None:
+        self._inline_hint_label.setText(hint)
+        self._hint_page.show()
+        self._hint_page.raise_()
+
+    def _clear_inline_hint(self) -> None:
+        self._inline_hint_label.setText("")
+        self._hint_page.hide()
+
+    def _install_filter_on_tree(self, root: QWidget) -> None:
+        flt = getattr(self, "_tooltip_filter", None)
+        if flt is None or not _qt_is_valid(flt) or not _qt_is_valid(root):
+            return
+        if not flt.is_watched(root):
+            flt.mark_watched(root)
+            root.installEventFilter(flt)
+        for child in root.findChildren(QWidget):
+            if _qt_is_valid(child) and not flt.is_watched(child):
+                flt.mark_watched(child)
+                child.installEventFilter(flt)
+
+    def _install_zero_leak_filters(self) -> None:
+        self._install_filter_on_tree(self)
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance()
+        flt = self._tooltip_filter
+        if app is not None:
+            app.removeEventFilter(flt)
+            app.installEventFilter(flt)
+
+            def _detach_on_destroy(_obj: Any = None, _flt: Any = flt) -> None:
+                cur_app = QApplication.instance()
+                if cur_app is not None and _qt_is_valid(_flt):
+                    cur_app.removeEventFilter(_flt)
+
+            self.destroyed.connect(_detach_on_destroy)
+
+    def _build_shortcuts_card(self) -> QFrame:
+        card = QFrame(self._container)
+        card.setObjectName("VayuShortcutsCard")
+        c_layout = QVBoxLayout(card)
+        c_layout.setContentsMargins(12, 9, 12, 9)
+        c_layout.setSpacing(6)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        title = QLabel("Keyboard Shortcuts", card)
+        title.setObjectName("VayuShortcutsTitle")
+        subtitle = QLabel("Stealth-protected · Active status dot", card)
+        subtitle.setStyleSheet(f"color: {theme.TEXT_MUTED}; font-size: 11px;")
+        header.addWidget(title)
+        header.addStretch(1)
+        header.addWidget(subtitle)
+        c_layout.addLayout(header)
+
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(5)
+
+        s = self.controller.settings
+        entries: list[tuple[str, str, tuple[str, ...]]] = [
+            (format_hotkey_label(s.HUD_HOTKEY), "Show / Hide HUD", (s.HUD_HOTKEY,)),
+            (format_hotkey_label(s.HUD_PTT_HOTKEY), "Push-to-Talk", (s.HUD_PTT_HOTKEY,)),
+            (format_hotkey_label(s.HUD_VISION_HOTKEY), "Passive Screen Vision", (s.HUD_VISION_HOTKEY,)),
+            (
+                format_hotkey_label(s.HUD_CLICK_THROUGH_HOTKEY),
+                "Click-Through Pass-Through",
+                (s.HUD_CLICK_THROUGH_HOTKEY,),
+            ),
+            (
+                "Ctrl+Alt+Up / Down",
+                "Opacity Up / Down",
+                (s.HUD_OPACITY_UP_HOTKEY, s.HUD_OPACITY_DOWN_HOTKEY),
+            ),
+            (format_hotkey_label(s.HUD_PANIC_HOTKEY), "Panic Hide", (s.HUD_PANIC_HOTKEY,)),
+            (format_hotkey_label(s.HUD_QUIT_HOTKEY), "Quit Vayu", (s.HUD_QUIT_HOTKEY,)),
+            ("F11", "Full-Screen Workspace", ()),
+            ("Esc", "Stop Speech / Hide", ()),
+        ]
+
+        self._shortcut_dots.clear()
+        for idx, (key_text, desc_text, config_keys) in enumerate(entries):
+            row_widget = QWidget(card)
+            r_layout = QHBoxLayout(row_widget)
+            r_layout.setContentsMargins(0, 0, 0, 0)
+            r_layout.setSpacing(6)
+
+            dot = QLabel("", row_widget)
+            dot.setFixedSize(7, 7)
+            dot.setStyleSheet(f"background-color: {theme.STATUS_EMERALD}; border-radius: 3px;")
+            self._shortcut_dots.append((config_keys, dot))
+
+            keycap = QLabel(key_text, row_widget)
+            keycap.setObjectName("VayuKeycapPill")
+
+            desc = QLabel(desc_text, row_widget)
+            desc.setObjectName("VayuShortcutDesc")
+
+            r_layout.addWidget(dot)
+            r_layout.addWidget(keycap)
+            r_layout.addWidget(desc, 1)
+            grid.addWidget(row_widget, idx // 2, idx % 2)
+
+        c_layout.addLayout(grid)
+        return card
+
+    def _refresh_shortcut_dots(self) -> None:
+        failed = self._hotkey_diagnostics.get("failed", {})
+        for keys, dot in self._shortcut_dots:
+            conflicted = bool(keys) and any(k in failed for k in keys)
+            color = theme.STATUS_AMBER if conflicted else theme.STATUS_EMERALD
+            dot.setStyleSheet(f"background-color: {color}; border-radius: 3px;")
+
+    def toggle_shortcuts(self) -> bool:
+        """Toggle embedded stealth-protected Shortcuts Drawer cleanly inside HUD."""
+        self._is_shortcuts_open = not self._is_shortcuts_open
+        self._shortcuts_card.setVisible(self._is_shortcuts_open)
+        self._help_btn.setChecked(self._is_shortcuts_open)
+        self._help_btn.setProperty("active", "true" if self._is_shortcuts_open else "false")
+        color = theme.ACCENT_CYAN if self._is_shortcuts_open else theme.TEXT_SECONDARY
+        self._help_btn.setIcon(render_vector_icon("help", color=color, size=17))
+        self._help_btn.style().unpolish(self._help_btn)
+        self._help_btn.style().polish(self._help_btn)
+        self._sync_hud_height(expanded=bool(self._turns) or (not self._confirm_card.isHidden()))
+        return self._is_shortcuts_open
 
     def _make_icon_btn(
         self,
         icon_name: str,
-        tooltip: str,
+        hint: str,
         color: str,
         *,
         checkable: bool = False,
@@ -425,19 +758,27 @@ class VayuHUD(QWidget):
         btn.setIcon(render_vector_icon(icon_name, color=color, size=17))
         btn.setIconSize(QSize(17, 17))
         btn.setFixedSize(30, 30)
-        btn.setToolTip(tooltip)
+        self._set_inline_hint_prop(btn, hint)
         btn.setCheckable(checkable)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         return btn
 
-    def _make_telemetry_pill(self, text: str, color: str = theme.TEXT_SECONDARY) -> QLabel:
-        lbl = QLabel(text, self._footer_widget)
+    def _make_telemetry_pill(
+        self,
+        text: str,
+        color: str = theme.TEXT_SECONDARY,
+        *,
+        hint: str = "",
+    ) -> QLabel:
+        lbl = QLabel(text, self._telemetry_page)
         lbl.setObjectName("VayuTelemetryPill")
         lbl.setStyleSheet(
             f"background-color: {theme.BG_ELEVATED}; color: {color}; "
             f"border: 1px solid {theme.BORDER_SUBTLE}; border-radius: 6px; "
             f"font-size: 11px; padding: 2px 7px;"
         )
+        if hint:
+            self._set_inline_hint_prop(lbl, hint)
         return lbl
 
     def _wire_signals(self) -> None:
@@ -476,14 +817,83 @@ class VayuHUD(QWidget):
         )
         return screen or QGuiApplication.primaryScreen()
 
-    def _position_top_center(self) -> None:
+    def _is_drag_allowed(self) -> bool:
+        return (
+            bool(getattr(self.controller.settings, "HUD_DRAGGABLE", True))
+            and not self._is_fullscreen
+            and not self._click_through
+        )
+
+    def _sync_drag_cursor(self) -> None:
+        cursor = Qt.CursorShape.OpenHandCursor if self._is_drag_allowed() else Qt.CursorShape.ArrowCursor
+        self.setCursor(cursor)
+        if hasattr(self, "_container"):
+            self._container.setCursor(cursor)
+        if hasattr(self, "_orb"):
+            self._orb.setCursor(cursor)
+
+    def _clamp_pos_to_screen(self, pos: QPoint, *, keep_fully_inside: bool = False) -> QPoint:
+        screen = (
+            QGuiApplication.screenAt(pos + QPoint(max(1, self.width() // 2), 20))
+            or self._resolve_active_screen()
+        )
+        if screen is None:
+            return QPoint(pos)
+        avail = screen.availableGeometry()
+        w = max(self.width(), theme.HUD_WIDTH)
+        h = max(self.height(), 78)
+        if keep_fully_inside:
+            min_x = avail.x()
+            max_x = avail.x() + max(0, avail.width() - w)
+            min_y = avail.y()
+            max_y = avail.y() + max(0, avail.height() - h)
+        else:
+            grab_w = min(120, max(48, w // 4))
+            min_x = avail.x() - w + grab_w
+            max_x = avail.x() + avail.width() - grab_w
+            min_y = avail.y()
+            max_y = avail.y() + max(0, avail.height() - 48)
+        return QPoint(max(min_x, min(pos.x(), max_x)), max(min_y, min(pos.y(), max_y)))
+
+    def _compute_spawn_position(self, mode: str | None = None) -> QPoint:
         screen = self._resolve_active_screen()
         if screen is None:
-            return
-        geom = screen.availableGeometry()
-        x = geom.x() + max(0, (geom.width() - theme.HUD_WIDTH) // 2)
-        y = geom.y() + 44
-        self.move(x, y)
+            return self.pos()
+        avail = screen.availableGeometry()
+        w = max(self.width(), theme.HUD_WIDTH)
+        h = max(self.height(), 78)
+        pos_mode = (
+            mode
+            if mode is not None
+            else str(getattr(self.controller.settings, "HUD_OPEN_POSITION", "center"))
+        ).strip().lower()
+        if pos_mode == "top_center":
+            return QPoint(avail.x() + max(0, (avail.width() - w) // 2), avail.y() + 28)
+        if pos_mode == "remember" and self._last_drag_pos is not None:
+            return self._clamp_pos_to_screen(self._last_drag_pos, keep_fully_inside=False)
+        return QPoint(
+            avail.x() + max(0, (avail.width() - w) // 2),
+            avail.y() + max(0, (avail.height() - h) // 2),
+        )
+
+    def _position_top_center(self) -> None:
+        self.move(self._compute_spawn_position("top_center"))
+
+    def _position_for_show(self, *, fresh_show: bool = True) -> QPoint:
+        pos_mode = str(getattr(self.controller.settings, "HUD_OPEN_POSITION", "center")).strip().lower()
+        reset_on_show = bool(getattr(self.controller.settings, "HUD_RESET_POSITION_ON_SHOW", True))
+        if pos_mode == "remember":
+            target = self._compute_spawn_position("remember")
+        elif fresh_show and (reset_on_show or not self._user_repositioned):
+            self._user_dragged = False
+            self._user_repositioned = False
+            target = self._compute_spawn_position(pos_mode)
+        elif self._user_repositioned and self._last_drag_pos is not None:
+            target = self._clamp_pos_to_screen(self._last_drag_pos, keep_fully_inside=False)
+        else:
+            target = self._compute_spawn_position(pos_mode) if fresh_show else self.pos()
+        self.move(target)
+        return target
 
     def _sync_opaque_fallback_style(self) -> None:
         fallback = not self.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -497,10 +907,19 @@ class VayuHUD(QWidget):
     def _update_stealth_badge(self) -> None:
         if not self.controller.settings.HUD_STEALTH_CAPTURE:
             self._set_pill_style(self._stealth_pill, "Stealth: Off", theme.TEXT_SECONDARY)
+            self._set_inline_hint_prop(
+                self._stealth_pill, "Stealth Off · Capture Exclusion Disabled"
+            )
         elif self._stealth_result.applied:
             self._set_pill_style(self._stealth_pill, "Stealth: ON", theme.STATUS_EMERALD)
+            self._set_inline_hint_prop(
+                self._stealth_pill, "Stealth ON · Excluded From Screen Capture"
+            )
         else:
             self._set_pill_style(self._stealth_pill, "Stealth: Off", theme.STATUS_AMBER)
+            err = int(getattr(self._stealth_result, "last_error", 0) or 0)
+            detail = f"Win32 Error {err}" if err else "Offscreen / Unavailable"
+            self._set_inline_hint_prop(self._stealth_pill, f"Stealth Unavailable · {detail}")
         self._passthrough_pill.setVisible(self._click_through)
 
     def _apply_native_stealth(self, *, force_no_activate: bool | None = None) -> StealthResult:
@@ -543,7 +962,11 @@ class VayuHUD(QWidget):
         registered: dict[str, str],
         failed: dict[str, str],
     ) -> None:
-        """Surface global hotkey registration status and conflicts in HUD pills/tooltips."""
+        """Surface global hotkey registration status and conflicts via zero-leak HUD telemetry."""
+        self._hotkey_diagnostics = {
+            "registered": dict(registered),
+            "failed": dict(failed),
+        }
         self._hotkey_conflict_summary = ""
         lines: list[str] = []
         if registered:
@@ -562,10 +985,10 @@ class VayuHUD(QWidget):
                 self._hotkey_conflict_summary,
                 theme.STATUS_AMBER,
             )
-        tooltip = "\n".join(lines) if lines else "Vayu HUD"
-        self.setToolTip(tooltip)
-        self._speed_pill.setToolTip(tooltip)
-        self._stealth_pill.setToolTip(tooltip)
+        summary_hint = " · ".join(lines) if lines else "Inference Speed & Hotkey Status"
+        self._set_inline_hint_prop(self._speed_pill, summary_hint)
+        self._update_stealth_badge()
+        self._refresh_shortcut_dots()
 
     def _on_topmost_tick(self) -> None:
         if not self.isVisible():
@@ -591,16 +1014,18 @@ class VayuHUD(QWidget):
             return
 
         click_h = (self._click_banner.sizeHint().height() + 8) if self._click_banner_active else 0
+        shortcuts_h = (
+            (self._shortcuts_card.sizeHint().height() + 6) if self._is_shortcuts_open else 0
+        )
+        self._footer_widget.show()
         if not expanded:
             self._body_divider.hide()
             self._scroll.hide()
-            self._footer_widget.hide()
-            self.setFixedHeight(78 + click_h)
+            self.setFixedHeight(78 + click_h + shortcuts_h)
             return
 
         self._body_divider.show()
         self._scroll.show()
-        self._footer_widget.show()
 
         self._body_content.adjustSize()
         content_h = self._body_content.sizeHint().height()
@@ -611,8 +1036,11 @@ class VayuHUD(QWidget):
         )
         chrome_h = 112
         target_h = max(
-            210 + click_h,
-            min(theme.HUD_MAX_HEIGHT, chrome_h + confirm_h + content_h + click_h + 16),
+            210 + click_h + shortcuts_h,
+            min(
+                theme.HUD_MAX_HEIGHT + shortcuts_h,
+                chrome_h + confirm_h + content_h + click_h + shortcuts_h + 16,
+            ),
         )
         self.setFixedHeight(target_h)
 
@@ -621,6 +1049,8 @@ class VayuHUD(QWidget):
         if not self._is_fullscreen:
             self._compact_geometry = self.geometry()
             self._is_fullscreen = True
+            self._stop_summon_animations(restore_opacity=True)
+            self._wave_overlay.stop()
             screen = self._resolve_active_screen()
             geom = screen.availableGeometry() if screen is not None else QRect(0, 0, 1280, 720)
             side_pad = max(14, (geom.width() - theme.HUD_FULLSCREEN_MAX_CONTENT_WIDTH) // 2)
@@ -638,7 +1068,8 @@ class VayuHUD(QWidget):
             self._fullscreen_btn.setIcon(
                 render_vector_icon("restore", color=theme.TEXT_SECONDARY, size=17)
             )
-            self._fullscreen_btn.setToolTip("Exit Full Screen (F11)")
+            self._set_inline_hint_prop(self._fullscreen_btn, "Exit Full Screen (F11)")
+            self._sync_drag_cursor()
             self._apply_native_stealth()
             return True
 
@@ -646,7 +1077,7 @@ class VayuHUD(QWidget):
         self._container.setProperty("fullscreen", "false")
         self._container.style().unpolish(self._container)
         self._container.style().polish(self._container)
-        self._main_layout.setContentsMargins(14, 10, 12, 10)
+        self._main_layout.setContentsMargins(14, 8, 12, 8)
         self.setMinimumSize(0, 0)
         self.setMaximumSize(16777215, 16777215)
         self.setFixedWidth(theme.HUD_WIDTH)
@@ -655,11 +1086,12 @@ class VayuHUD(QWidget):
         if saved is not None and saved.width() > 0:
             self.move(saved.x(), saved.y())
         else:
-            self._position_top_center()
+            self._position_for_show(fresh_show=True)
         self._fullscreen_btn.setIcon(
             render_vector_icon("maximize", color=theme.TEXT_SECONDARY, size=17)
         )
-        self._fullscreen_btn.setToolTip("Full-Screen Workspace (F11)")
+        self._set_inline_hint_prop(self._fullscreen_btn, "Full-Screen Workspace (F11)")
+        self._sync_drag_cursor()
         self._apply_native_stealth()
         return False
 
@@ -668,40 +1100,90 @@ class VayuHUD(QWidget):
         if bar is not None:
             bar.setValue(bar.maximum())
 
-    def show_passive(self) -> None:
-        """Show HUD without stealing Win32 keyboard focus (`WS_EX_NOACTIVATE`)."""
+    def _stop_summon_animations(self, *, restore_opacity: bool = False) -> None:
+        if self._opacity_anim.state() == QPropertyAnimation.State.Running:
+            self._opacity_anim.stop()
+        if self._pos_anim.state() == QPropertyAnimation.State.Running:
+            self._pos_anim.stop()
+        if restore_opacity:
+            target_opacity = float(getattr(self, "_hud_opacity", self.controller.settings.HUD_OPACITY))
+            self.setWindowOpacity(max(0.25, min(1.0, target_opacity)))
+
+    def _present_hud(self, *, no_activate: bool) -> None:
+        was_visible = self.isVisible()
         self.capture_external_foreground()
-        if not self._user_repositioned and not self._is_fullscreen:
-            self._position_top_center()
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        self.show()
-        self.raise_()
-        self._apply_native_stealth(force_no_activate=True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, no_activate)
+        if was_visible:
+            self.show()
+            self.raise_()
+            self._apply_native_stealth(force_no_activate=no_activate)
+            if not no_activate:
+                self.activateWindow()
+                self._input.setFocus()
+            self.controller.set_hud_visible(True)
+            return
+
+        target_pos = self.pos() if self._is_fullscreen else self._position_for_show(fresh_show=True)
+        target_opacity = max(
+            0.25,
+            min(1.0, float(getattr(self, "_hud_opacity", self.controller.settings.HUD_OPACITY))),
+        )
+        anim_on = (
+            bool(getattr(self.controller.settings, "HUD_ANIMATION_ENABLED", True))
+            and not self._is_fullscreen
+        )
+        wave_on = anim_on and bool(getattr(self.controller.settings, "HUD_ANIMATION_WAVE_ENABLED", True))
+        self._stop_summon_animations(restore_opacity=False)
+
+        if anim_on:
+            start_pos = QPoint(target_pos.x(), target_pos.y() + 14)
+            self.move(start_pos)
+            self.setWindowOpacity(0.0)
+            self.show()
+            self.raise_()
+            self._apply_native_stealth(force_no_activate=no_activate)
+            self.setWindowOpacity(0.0)
+            self._opacity_anim.setStartValue(0.0)
+            self._opacity_anim.setEndValue(target_opacity)
+            self._pos_anim.setStartValue(start_pos)
+            self._pos_anim.setEndValue(target_pos)
+            self._opacity_anim.start()
+            self._pos_anim.start()
+            self._rim_glow.trigger_summon()
+            if wave_on:
+                self._wave_overlay.trigger_pulse(QRect(target_pos, self.size()))
+        else:
+            self._rim_glow.stop()
+            self._wave_overlay.stop()
+            self.move(target_pos)
+            self.setWindowOpacity(target_opacity)
+            self.show()
+            self.raise_()
+            self._apply_native_stealth(force_no_activate=no_activate)
+
+        if not no_activate:
+            self.activateWindow()
+            self._input.setFocus()
         self.controller.set_hud_visible(True)
 
+    def show_passive(self) -> None:
+        """Show HUD without stealing Win32 keyboard focus (`WS_EX_NOACTIVATE`)."""
+        self._present_hud(no_activate=True)
+
     def show_and_focus(self, *, focus: bool | None = None) -> None:
-        """Show HUD at top-center (or last dragged spot), focusing unless no-activate is set."""
-        self.capture_external_foreground()
+        """Show HUD centered/positioned, focusing unless no-activate is configured."""
         should_focus = (
             not bool(self.controller.settings.HUD_NO_ACTIVATE_ON_SHOW)
             if focus is None
             else bool(focus)
         )
-        if not should_focus:
-            self.show_passive()
-            return
-        if not self._user_repositioned and not self._is_fullscreen:
-            self._position_top_center()
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
-        self.show()
-        self.raise_()
-        self._apply_native_stealth(force_no_activate=False)
-        self.activateWindow()
-        self._input.setFocus()
-        self.controller.set_hud_visible(True)
+        self._present_hud(no_activate=not should_focus)
 
     def hide_to_tray(self) -> None:
         """Collapse out of the way cleanly into the Windows System Tray or hidden state."""
+        self._stop_summon_animations(restore_opacity=True)
+        self._rim_glow.stop()
+        self._wave_overlay.stop()
         self.hide()
         self.controller.set_hud_visible(False)
 
@@ -723,6 +1205,7 @@ class VayuHUD(QWidget):
             click_through=self._click_through,
             no_activate=bool(self.controller.settings.HUD_NO_ACTIVATE_ON_SHOW),
         )
+        self._sync_drag_cursor()
         self._update_stealth_badge()
         self._speed_pill.setText(
             "Pass-Through: ON" if self._click_through else "Pass-Through: Off"
@@ -731,6 +1214,7 @@ class VayuHUD(QWidget):
 
     def step_opacity(self, delta: float) -> float:
         """Adjust HUD opacity within `[0.25, 0.98]` and sync layered alpha attributes."""
+        self._stop_summon_animations(restore_opacity=False)
         current = float(getattr(self, "_hud_opacity", self.controller.settings.HUD_OPACITY))
         updated = round(max(0.25, min(0.98, current + float(delta))), 2)
         self._hud_opacity = updated
@@ -743,7 +1227,10 @@ class VayuHUD(QWidget):
         return updated
 
     def panic_hide(self) -> None:
-        """Instant panic hide: collapse overlay immediately and abort active TTS/voice."""
+        """Instant panic hide: abort animations, wave overlay, HUD window, and active voice/TTS."""
+        self._stop_summon_animations(restore_opacity=True)
+        self._rim_glow.stop()
+        self._wave_overlay.stop()
         self.hide_to_tray()
         self.controller.abort_all_voice()
 
@@ -804,21 +1291,27 @@ class VayuHUD(QWidget):
         self._orb.set_state(state if state in valid else "ready")  # type: ignore[arg-type]
         if state == "listening":
             self._voice_pill.setText("Voice: Listening")
-        elif state == "speaking" and not self.controller.is_silent_stealth:
-            self._voice_pill.setText("Voice: Speaking")
-        elif not self.controller.is_hands_free_active:
-            if self.controller.is_silent_stealth:
-                self._voice_pill.setText("Voice: Silent")
-            else:
-                self._voice_pill.setText(
-                    "Voice: Speak ON" if self.controller.speak_replies else "Voice: Off"
-                )
+            if bool(getattr(self.controller.settings, "HUD_ANIMATION_ENABLED", True)):
+                self._rim_glow.start_ambient(theme.ACCENT_CYAN)
+        else:
+            if state in ("ready", "error") and not self._click_banner_active:
+                self._rim_glow.stop_ambient()
+            if state == "speaking" and not self.controller.is_silent_stealth:
+                self._voice_pill.setText("Voice: Speaking")
+            elif not self.controller.is_hands_free_active:
+                if self.controller.is_silent_stealth:
+                    self._voice_pill.setText("Voice: Silent")
+                else:
+                    self._voice_pill.setText(
+                        "Voice: Speak ON" if self.controller.speak_replies else "Voice: Off"
+                    )
 
     def _on_user_submitted(self, user_text: str) -> None:
         turn = _TurnDisplayWidget(user_text, parent=self._body_content)
         idx = max(0, self._body_layout.count() - 1)
         self._body_layout.insertWidget(idx, turn)
         self._turns.append(turn)
+        self._clear_btn.show()
         self._sync_hud_height(expanded=True)
         QTimer.singleShot(10, self._scroll_to_bottom)
 
@@ -913,6 +1406,8 @@ class VayuHUD(QWidget):
 
     def _on_hide_for_capture(self) -> None:
         self._was_visible_before_capture = self.isVisible()
+        self._stop_summon_animations(restore_opacity=True)
+        self._wave_overlay.stop()
         if self._was_visible_before_capture:
             self.hide()
             from PySide6.QtWidgets import QApplication
@@ -953,6 +1448,7 @@ class VayuHUD(QWidget):
             self._body_layout.removeWidget(turn)
             turn.deleteLater()
         self._turns.clear()
+        self._clear_btn.hide()
         self._speed_pill.setText("Cleared")
         self._sync_hud_height(expanded=False)
 
@@ -969,10 +1465,13 @@ class VayuHUD(QWidget):
                 (message or "Click anywhere to write...")[:48],
                 theme.STATUS_AMBER,
             )
+            if bool(getattr(self.controller.settings, "HUD_ANIMATION_ENABLED", True)):
+                self._rim_glow.start_ambient(theme.STATUS_AMBER)
         else:
             self._click_banner.hide()
             self._click_banner.setText("")
             self._set_pill_style(self._speed_pill, "Ready", theme.TEXT_SECONDARY)
+            self._rim_glow.stop_ambient()
         self._sync_hud_height(expanded=bool(self._turns))
 
     def _on_error(self, message: str) -> None:
@@ -985,6 +1484,10 @@ class VayuHUD(QWidget):
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         key = event.key()
+        if key == Qt.Key.Key_F1:
+            self.toggle_shortcuts()
+            event.accept()
+            return
         if key == Qt.Key.Key_F11:
             self.toggle_fullscreen()
             event.accept()
@@ -1003,6 +1506,8 @@ class VayuHUD(QWidget):
         if key == Qt.Key.Key_Escape:
             if self._is_speaking:
                 self.controller.stop_speaking()
+            elif self._is_shortcuts_open:
+                self.toggle_shortcuts()
             elif self._is_fullscreen:
                 self.toggle_fullscreen()
             else:
@@ -1012,25 +1517,50 @@ class VayuHUD(QWidget):
 
         super().keyPressEvent(event)
 
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        from PySide6.QtWidgets import QApplication
+
+        self._stop_summon_animations(restore_opacity=False)
+        if hasattr(self, "_rim_glow"):
+            self._rim_glow.stop()
+        if hasattr(self, "_wave_overlay"):
+            self._wave_overlay.stop()
+            self._wave_overlay.close()
+        app = QApplication.instance()
+        if app is not None and hasattr(self, "_tooltip_filter"):
+            app.removeEventFilter(self._tooltip_filter)
+        super().closeEvent(event)
+
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        if not self._is_fullscreen and event.button() == Qt.MouseButton.LeftButton:
+        if self._is_drag_allowed() and event.button() == Qt.MouseButton.LeftButton:
+            child = self.childAt(event.position().toPoint())
+            if isinstance(child, (QLineEdit, QPushButton)):
+                super().mousePressEvent(event)
+                return
+            self._stop_summon_animations(restore_opacity=True)
             self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
             event.accept()
             return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if (
-            not self._is_fullscreen
+            self._is_drag_allowed()
             and self._drag_offset is not None
             and (event.buttons() & Qt.MouseButton.LeftButton)
         ):
-            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            raw_pos = event.globalPosition().toPoint() - self._drag_offset
+            clamped = self._clamp_pos_to_screen(raw_pos, keep_fully_inside=False)
+            self.move(clamped)
+            self._user_dragged = True
             self._user_repositioned = True
+            self._last_drag_pos = QPoint(clamped)
             event.accept()
             return
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         self._drag_offset = None
+        self._sync_drag_cursor()
         super().mouseReleaseEvent(event)

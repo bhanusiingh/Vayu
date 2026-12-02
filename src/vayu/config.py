@@ -318,6 +318,28 @@ class Settings(BaseSettings):
         description="Seconds to wait for user click before cancelling write_where_i_click.",
     )
 
+    # Phase 8.7: Floating HUD Spawn Position, Free Drag & Luminous Animations
+    HUD_OPEN_POSITION: str = Field(
+        default="center",
+        description='Default HUD spawn alignment on active monitor: "center", "top_center", or "remember".',
+    )
+    HUD_DRAGGABLE: bool = Field(
+        default=True,
+        description="Allow smooth mouse dragging of the floating HUD after it opens.",
+    )
+    HUD_RESET_POSITION_ON_SHOW: bool = Field(
+        default=True,
+        description="Re-center the HUD on each fresh summon when HUD_OPEN_POSITION is center/top_center.",
+    )
+    HUD_ANIMATION_ENABLED: bool = Field(
+        default=True,
+        description="Enable entrance fade/glide reveal and luminous rim trace (False for reduced motion).",
+    )
+    HUD_ANIMATION_WAVE_ENABLED: bool = Field(
+        default=True,
+        description="Enable the stealth-protected outer expanding wave pulse on HUD summon.",
+    )
+
 
 def get_settings() -> Settings:
     """Create a fresh Settings instance from the current environment."""
