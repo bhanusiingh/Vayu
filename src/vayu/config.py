@@ -64,6 +64,17 @@ class Settings(BaseSettings):
         ge=0,
         description="Maximum conversation turns retained in the sliding history window.",
     )
+    CONTEXT_BUDGET_RATIO: float = Field(
+        default=0.75,
+        gt=0.25,
+        le=0.95,
+        description="Maximum fraction of NUM_CTX used before oldest conversation turns are trimmed.",
+    )
+    TOOL_RESULT_MAX_CHARS: int = Field(
+        default=1800,
+        ge=200,
+        description="Maximum characters retained for any single tool result in conversation history.",
+    )
     TEMPERATURE: float = Field(
         default=0.4,
         ge=0.0,
@@ -374,6 +385,50 @@ class Settings(BaseSettings):
         ge=5,
         le=500,
         description="Mouse delta threshold in pixels that yields real cursor control back to the user.",
+    )
+
+    # Phase 9.5: Zero-Focus-Loss Ghost HUD + Modifier-Free Single-Key Hotkeys + Topmost Guard
+    HUD_NO_ACTIVATE_MODE: bool = Field(
+        default=True,
+        description="Ghost Mode: HUD never steals OS foreground focus when shown, clicked, or dragged.",
+    )
+    HUD_TOPMOST_KEEPALIVE_MS: int = Field(
+        default=180,
+        ge=0,
+        le=5000,
+        description="Periodic SWP_NOACTIVATE HWND_TOPMOST re-assert interval in ms while HUD is visible (0 disables).",
+    )
+    HOTKEY_PROFILE: str = Field(
+        default="single_key",
+        description='Active global hotkey profile: "single_key" (zero modifiers) or "legacy" (Ctrl+Alt+*).',
+    )
+    HOTKEY_TOGGLE_HUD: str = Field(
+        default="F8",
+        description="Single-key global hotkey to show/hide Vayu Ghost HUD without stealing focus.",
+    )
+    HOTKEY_QUICK_VISION: str = Field(
+        default="F9",
+        description="Single-key global hotkey to capture screen and answer read-only without stealing focus.",
+    )
+    HOTKEY_QUICK_CLICK: str = Field(
+        default="F10",
+        description="Single-key global hotkey to capture screen and click target via click_target_id without stealing focus.",
+    )
+    HOTKEY_PTT: str = Field(
+        default="F7",
+        description="Single-key global hotkey for Push-to-Talk.",
+    )
+    HOTKEY_PASS_THROUGH: str = Field(
+        default="F6",
+        description="Single-key global hotkey to toggle Ghost HUD click-through pass-through.",
+    )
+    HOTKEY_PANIC_HIDE: str = Field(
+        default="Pause",
+        description="Single-key global hotkey to instantly hide HUD, overlays, and abort voice/TTS.",
+    )
+    HOTKEY_QUIT: str = Field(
+        default="ScrollLock",
+        description="Single-key global hotkey to cleanly exit the background daemon.",
     )
 
 

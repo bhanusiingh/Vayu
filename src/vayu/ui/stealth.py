@@ -31,12 +31,20 @@ WS_EX_LAYERED = 0x00080000
 WS_EX_NOACTIVATE = 0x08000000
 LWA_ALPHA = 0x00000002
 
-# `SetWindowPos` constants
+# `SetWindowPos` / `ShowWindow` / `WM_MOUSEACTIVATE` constants
 HWND_TOPMOST = -1
 SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
+SWP_SHOWWINDOW = 0x0040
+SW_SHOWNOACTIVATE = 4
+WM_MOUSEACTIVATE = 0x0021
+MA_ACTIVATE = 1
+MA_ACTIVATEANDEAT = 2
+MA_NOACTIVATE = 3
+MA_NOACTIVATEANDEAT = 4
 
 # DWM rounded corner constants (Windows 11)
 DWMWA_WINDOW_CORNER_PREFERENCE = 33
@@ -110,6 +118,8 @@ def _get_user32(override: Any | None = None) -> Any | None:
             ctypes.c_uint,
         ]
         lib.SetWindowPos.restype = wintypes.BOOL
+        lib.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        lib.ShowWindow.restype = wintypes.BOOL
         _CACHED_USER32 = lib
     return _CACHED_USER32
 
@@ -263,6 +273,53 @@ def enforce_topmost(
             0,
             0,
             flags,
+        )
+    )
+
+
+def show_window_no_activate(
+    hwnd: int,
+    *,
+    x: int | None = None,
+    y: int | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    user32: Any | None = None,
+    force_run: bool = False,
+) -> bool:
+    """Show `hwnd` cleanly with `SW_SHOWNOACTIVATE` + `HWND_TOPMOST` and zero focus transfer."""
+    if not hwnd or (user32 is None and not force_run and not is_stealth_supported()):
+        return False
+
+    u32 = _get_user32(user32)
+    if u32 is None:
+        return False
+
+    if hasattr(u32, "ShowWindow"):
+        u32.ShowWindow(wintypes.HWND(hwnd), SW_SHOWNOACTIVATE)
+
+    if None not in (x, y, width, height):
+        return bool(
+            u32.SetWindowPos(
+                wintypes.HWND(hwnd),
+                wintypes.HWND(HWND_TOPMOST),
+                int(x),  # type: ignore[arg-type]
+                int(y),  # type: ignore[arg-type]
+                int(width),  # type: ignore[arg-type]
+                int(height),  # type: ignore[arg-type]
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+        )
+
+    return bool(
+        u32.SetWindowPos(
+            wintypes.HWND(hwnd),
+            wintypes.HWND(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
         )
     )
 

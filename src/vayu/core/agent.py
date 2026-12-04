@@ -9,13 +9,19 @@ import time
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any, Literal
 
-from vayu.core.brain import _XML_RECOVERY_NUDGE, VayuBrain, is_malformed_tool_xml_error
+from vayu.core.brain import (
+    _XML_RECOVERY_NUDGE,
+    VayuBrain,
+    is_context_overflow_error,
+    is_malformed_tool_xml_error,
+)
 from vayu.core.fast_path import FastPathRouter
 from vayu.core.types import AgentEvent, Message, ToolExecutionResult, TurnMetrics
 from vayu.memory.context import MemoryContextBuilder
 from vayu.tools.filesystem import precheck_delete_path
 from vayu.tools.registry import ToolRegistry
 from vayu.tools.safety import requires_tool_confirmation
+from vayu.tools.screen_grounding import format_screen_targets_note, scan_screen_targets
 from vayu.vision.capture import CapturedImage, VisionSource, capture_by_mode
 from vayu.vision.router import VisionRouter
 
@@ -25,18 +31,60 @@ if TYPE_CHECKING:
 ConfirmCallback = Callable[[str, dict[str, Any]], bool]
 VisionRequestMode = Literal["screen", "screen_hd", "window", "webcam"]
 
-_VISION_ACTION_CUE_RE = re.compile(
-    r"\b(?:create|write|save|open|delete|remove|copy|clipboard|search|play|close|"
-    r"click|clck|tap|press|select|slect|choose|pick|mcq|quiz|solve|answer|answr|corre|"
-    r"option|button|icon|checkbox|submit|"
-    r"message|whatsapp|remember|forget|profile|banao|likho|kholo|hatao|yaad)\b",
+_SCOPED_SCREEN_ACTION_TOOL_NAMES: tuple[str, ...] = (
+    "click_target_id",
+    "click_screen_text",
+    "click_ui_element",
+    "mouse_action",
+    "write_to_active_textbox",
+)
+_VISION_SCREEN_ACTION_RE = re.compile(
+    r"\b(?:click|clck|tap|press|select|slect|choose|pick|solve|search|type|"
+    r"cross\s+icon|close\s+button|close\s+icon|not\s+clicked|click\s+again|"
+    r"submit\s+button|check\s*box|radio\s+button|corre\s+answer|answr)\b",
     re.IGNORECASE,
+)
+_VISION_OS_ACTION_RE = re.compile(
+    r"\b(?:create|write|save|open|delete|remove|copy|clipboard|play|"
+    r"close\b(?!\s+(?:button|icon))|message|whatsapp|remember|forget|profile|"
+    r"banao|likho|kholo|hatao|yaad)\b",
+    re.IGNORECASE,
+)
+_VISION_READONLY_CUE_RE = re.compile(
+    r"\b(?:tell\s+me|what(?:'s|\s+is)|which\s+(?:one|option|is)|explain|read|describe)\b",
+    re.IGNORECASE,
+)
+_TOOL_FREE_VISION_FALLBACK_NUDGE = (
+    "Tool call XML failed twice. Answer concisely using ONLY the attached image without calling tools."
 )
 
 
+def _classify_vision_scope(user_text: str) -> Literal["readonly", "screen_action", "full_tools"]:
+    """Determine tool scoping on vision turns: `'readonly'`, `'screen_action'`, or `'full_tools'`."""
+    text = (user_text or "").strip()
+    if not text:
+        return "readonly"
+    has_os = bool(_VISION_OS_ACTION_RE.search(text))
+    has_screen_act = bool(_VISION_SCREEN_ACTION_RE.search(text))
+    if has_os:
+        return "full_tools"
+    if has_screen_act:
+        # "tell me correct answer" without click/select/choose/solve stays readonly;
+        # here _VISION_SCREEN_ACTION_RE already requires explicit action words or click typos.
+        if _VISION_READONLY_CUE_RE.search(text) and not re.search(
+            r"\b(?:click|clck|tap|press|select|slect|choose|pick|solve|search|type|"
+            r"cross\s+icon|close\s+button|close\s+icon|not\s+clicked|click\s+again)\b",
+            text,
+            re.IGNORECASE,
+        ):
+            return "readonly"
+        return "screen_action"
+    return "readonly"
+
+
 def _vision_requires_tools(user_text: str) -> bool:
-    """Return True if a vision turn also asks to perform an OS/file/browser/memory action."""
-    return bool(_VISION_ACTION_CUE_RE.search(user_text or ""))
+    """Return True if a vision turn requires tools (`screen_action` or `full_tools`)."""
+    return _classify_vision_scope(user_text) != "readonly"
 
 _SIDE_EFFECT_TOOLS = frozenset(
     {
@@ -58,6 +106,7 @@ _SIDE_EFFECT_TOOLS = frozenset(
         "toggle_mobile_hotspot",
         "system_toggle",
         "mouse_action",
+        "click_target_id",
         "click_screen_text",
         "click_ui_element",
     }
@@ -79,6 +128,7 @@ class VayuAgent:
         *,
         vision_router: VisionRouter | None = None,
         capture_fn: Callable[[VisionSource], CapturedImage] | None = None,
+        scan_targets_fn: Callable[[int], list[dict[str, Any]]] | None = None,
         memory_store: MemoryStore | None = None,
         context_builder: MemoryContextBuilder | None = None,
         session_id: int | None = None,
@@ -89,6 +139,7 @@ class VayuAgent:
         self.fast_path = fast_path or FastPathRouter()
         self.vision_router = vision_router or VisionRouter()
         self._capture_fn = capture_fn
+        self._scan_targets_fn = scan_targets_fn or scan_screen_targets
         self.memory_store = memory_store
         if context_builder is not None:
             self.context_builder = context_builder
@@ -285,9 +336,22 @@ class VayuAgent:
                 )
                 return
 
-        # Pure visual Q&A skips tool schemas (~2000+ tokens saved) unless OS/file/memory actions are requested
-        if images and not _vision_requires_tools(user_text):
-            ollama_tools = None
+        # Pure visual Q&A passes empty tools (`[]`); screen actions pass 5 scoped tools + target map
+        vision_scope = _classify_vision_scope(user_text) if images else "full_tools"
+        targets_context: str | None = None
+        if images and vision_scope == "readonly":
+            ollama_tools: list[dict[str, Any]] | None = []
+        elif images and vision_scope == "screen_action":
+            scanned: list[dict[str, Any]] = []
+            try:
+                scanned = self._scan_targets_fn(40)
+            except Exception:
+                scanned = []
+            targets_note = format_screen_targets_note(scanned)
+            if targets_note:
+                targets_context = targets_note
+            scoped = self.registry.to_ollama_tools(_SCOPED_SCREEN_ACTION_TOOL_NAMES)
+            ollama_tools = scoped if scoped else (self.registry.to_ollama_tools() or None)
         else:
             ollama_tools = self.registry.to_ollama_tools() or None
 
@@ -296,6 +360,12 @@ class VayuAgent:
             voice_mode=voice_mode,
             session_mode=session_mode,
         )
+        if targets_context:
+            extra_system_context = (
+                f"{extra_system_context}\n\n{targets_context}".strip()
+                if extra_system_context
+                else targets_context
+            )
 
         last_metrics: TurnMetrics | None = None
         had_pending_tools = False
@@ -307,11 +377,23 @@ class VayuAgent:
         for iteration in range(self.max_iterations):
             turn_tool_calls: list[dict[str, Any]] = []
             xml_retried = False
+            ctx_retried = False
+            tool_free_fallback_used = False
             while True:
                 turn_tool_calls.clear()
                 ctx = extra_system_context
-                if xml_retried:
-                    ctx = f"{extra_system_context}\n\n{_XML_RECOVERY_NUDGE}".strip() if extra_system_context else _XML_RECOVERY_NUDGE
+                if tool_free_fallback_used:
+                    ctx = (
+                        f"{extra_system_context}\n\n{_TOOL_FREE_VISION_FALLBACK_NUDGE}".strip()
+                        if extra_system_context
+                        else _TOOL_FREE_VISION_FALLBACK_NUDGE
+                    )
+                elif xml_retried:
+                    ctx = (
+                        f"{extra_system_context}\n\n{_XML_RECOVERY_NUDGE}".strip()
+                        if extra_system_context
+                        else _XML_RECOVERY_NUDGE
+                    )
                 if iteration == 0:
                     chat_kwargs: dict[str, Any] = {
                         "user_text": user_text,
@@ -346,9 +428,18 @@ class VayuAgent:
                             last_metrics = event.metrics
                     break
                 except Exception as exc:
-                    if not xml_retried and not getattr(exc, "_vayu_xml_retried", False) and is_malformed_tool_xml_error(exc):
-                        xml_retried = True
+                    if not ctx_retried and not getattr(exc, "_vayu_ctx_retried", False) and is_context_overflow_error(exc):
+                        ctx_retried = True
+                        self.brain.clear_history()
                         continue
+                    if is_malformed_tool_xml_error(exc):
+                        if not xml_retried and not getattr(exc, "_vayu_xml_retried", False):
+                            xml_retried = True
+                            continue
+                        if images and ollama_tools and not tool_free_fallback_used:
+                            tool_free_fallback_used = True
+                            ollama_tools = []
+                            continue
                     raise
 
             if not turn_tool_calls:

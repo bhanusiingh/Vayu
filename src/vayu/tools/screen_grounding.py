@@ -6,11 +6,14 @@ import ctypes
 import ctypes.wintypes as wintypes
 import difflib
 import json
+import math
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -18,7 +21,16 @@ from typing import Any
 from PIL import Image, ImageOps, ImageStat
 
 from vayu.tools.cursor_control import ensure_dpi_aware, mouse_action
-from vayu.tools.desktop_control import get_last_external_window, get_own_vayu_hwnds
+from vayu.tools.desktop_control import (
+    VK_CONTROL,
+    VK_RETURN,
+    VK_V,
+    get_last_external_window,
+    get_own_vayu_hwnds,
+    safe_clipboard_get,
+    safe_clipboard_set,
+    send_key_combo,
+)
 from vayu.vision.capture import _create_mss, _grab_region
 
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
@@ -1078,3 +1090,199 @@ def click_ui_element(
     )
     win_label = hit.get("window_title") or window_title or "target window"
     return f"Matched UI control '{hit['name']}' ({hit.get('control_type', 'Control')}) on '{win_label}' -> {click_msg}"
+
+
+_SCREEN_TARGETS_LOCK = threading.Lock()
+_LAST_SCREEN_TARGETS: list[dict[str, Any]] = []
+_INTERACTIVE_UIA_TYPES = frozenset(
+    {
+        "Button",
+        "Edit",
+        "ComboBox",
+        "Hyperlink",
+        "MenuItem",
+        "TabItem",
+        "CheckBox",
+        "RadioButton",
+        "ListItem",
+    }
+)
+
+
+def get_last_screen_targets() -> list[dict[str, Any]]:
+    """Return a thread-safe snapshot of pre-scanned numbered screen targets."""
+    with _SCREEN_TARGETS_LOCK:
+        return [dict(item) for item in _LAST_SCREEN_TARGETS]
+
+
+def scan_screen_targets(
+    max_targets: int = 40,
+    *,
+    monitor: int = 1,
+    ocr_list_fn: Callable[[], list[dict[str, Any]]] | None = None,
+    uia_list_fn: Callable[[], list[dict[str, Any]]] | None = None,
+    own_rects_fn: Callable[[], list[tuple[int, int, int, int]]] | None = None,
+) -> list[dict[str, Any]]:
+    """Scan dark-mode OCR lines + interactive UIA controls into deduplicated targets `[1..N]`."""
+    own_rects = (own_rects_fn or _get_own_window_rects)()
+
+    try:
+        ocr_items = list((ocr_list_fn or (lambda: find_text_on_screen("", monitor=monitor)))())
+    except Exception:
+        ocr_items = []
+
+    try:
+        if uia_list_fn is not None:
+            raw_uia = list(uia_list_fn())
+        else:
+            pref_hwnd, _ = get_last_external_window()
+            raw_uia = _run_uia_control_script("", "", preferred_hwnd=pref_hwnd)
+    except Exception:
+        raw_uia = []
+
+    candidates: list[dict[str, Any]] = []
+
+    for item in raw_uia:
+        if not isinstance(item, dict):
+            continue
+        ctype_raw = str(item.get("control_type") or "").replace("ControlType.", "").strip()
+        if ctype_raw and ctype_raw not in _INTERACTIVE_UIA_TYPES:
+            continue
+        label = " ".join(str(item.get("name") or item.get("automation_id") or "").split())
+        if not label:
+            continue
+        cx = int(item.get("cx") or (int(item.get("x", 0)) + max(1, int(item.get("w", 1))) // 2))
+        cy = int(item.get("cy") or (int(item.get("y", 0)) + max(1, int(item.get("h", 1))) // 2))
+        if _point_in_rects(cx, cy, own_rects):
+            continue
+        role = "input" if ctype_raw in ("Edit", "ComboBox") else "button"
+        candidates.append(
+            {
+                "label": label[:48],
+                "kind": role,
+                "source": "uia",
+                "x": int(item.get("x", cx)),
+                "y": int(item.get("y", cy)),
+                "w": int(item.get("w", 24)),
+                "h": int(item.get("h", 20)),
+                "cx": cx,
+                "cy": cy,
+            }
+        )
+
+    for item in ocr_items:
+        if not isinstance(item, dict):
+            continue
+        label = " ".join(str(item.get("text") or "").split())
+        if not label:
+            continue
+        cx = int(item.get("cx") or (int(item.get("x", 0)) + max(1, int(item.get("w", 1))) // 2))
+        cy = int(item.get("cy") or (int(item.get("y", 0)) + max(1, int(item.get("h", 1))) // 2))
+        if _point_in_rects(cx, cy, own_rects):
+            continue
+        candidates.append(
+            {
+                "label": label[:48],
+                "kind": "text",
+                "source": "ocr",
+                "x": int(item.get("x", cx)),
+                "y": int(item.get("y", cy)),
+                "w": int(item.get("w", 24)),
+                "h": int(item.get("h", 16)),
+                "cx": cx,
+                "cy": cy,
+            }
+        )
+
+    deduped: list[dict[str, Any]] = []
+    for cand in candidates:
+        cx, cy = int(cand["cx"]), int(cand["cy"])
+        if any(math.hypot(cx - int(k["cx"]), cy - int(k["cy"])) <= 28.0 for k in deduped):
+            continue
+        deduped.append(cand)
+
+    deduped.sort(key=lambda t: (int(t["cy"]), int(t["cx"])))
+    limit = max(1, int(max_targets))
+    numbered: list[dict[str, Any]] = []
+    for idx, item in enumerate(deduped[:limit], start=1):
+        numbered.append({"id": idx, **item})
+
+    with _SCREEN_TARGETS_LOCK:
+        _LAST_SCREEN_TARGETS[:] = numbered
+    return [dict(item) for item in numbered]
+
+
+def format_screen_targets_note(targets: list[dict[str, Any]], *, max_chars: int = 1400) -> str:
+    """Format compact `[id] "label" (kind)` map so Vayu can call `click_target_id(target_id=...)`."""
+    if not targets:
+        return ""
+    header = "Pre-scanned clickable screen targets (call click_target_id FIRST when one matches):"
+    parts: list[str] = [header]
+    used = len(header)
+    for item in targets:
+        label = str(item.get("label") or "").replace('"', "'")
+        entry = f"[{int(item['id'])}] \"{label}\" ({item.get('kind', 'text')})"
+        if used + len(entry) + 1 > max_chars:
+            break
+        parts.append(entry)
+        used += len(entry) + 1
+    return "\n".join(parts)
+
+
+def click_target_id(
+    target_id: int,
+    button: str = "left",
+    text_to_type: str = "",
+    press_enter: bool = False,
+    *,
+    targets: list[dict[str, Any]] | None = None,
+    click_fn: Callable[..., str] | None = None,
+    clipboard_get_fn: Callable[[], str] | None = None,
+    clipboard_set_fn: Callable[[str], None] | None = None,
+    send_keys_fn: Callable[..., None] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> str:
+    """Click a pre-scanned screen target by ID and optionally type text + press Enter."""
+    active_targets = targets if targets is not None else get_last_screen_targets()
+    if not active_targets:
+        return "Error: No pre-scanned screen targets are available. Use click_screen_text or click_ui_element instead."
+
+    try:
+        tid = int(target_id)
+    except (TypeError, ValueError):
+        return f"Error: Invalid target_id {target_id!r}."
+
+    hit = next((t for t in active_targets if int(t.get("id", -1)) == tid), None)
+    if hit is None:
+        return (
+            f"Error: Screen target_id={tid} not found "
+            f"(available IDs: 1..{len(active_targets)})."
+        )
+
+    clicker = click_fn or mouse_action
+    sleeper = sleep_fn or time.sleep
+    sender = send_keys_fn or send_key_combo
+    cx, cy = int(hit["cx"]), int(hit["cy"])
+    click_msg = clicker(action="click", x=cx, y=cy, button=button, coord_space="pixel")
+    parts = [f"Clicked target [{tid}] '{hit.get('label', '')}' -> {click_msg}"]
+
+    if text_to_type:
+        sleeper(0.100)
+        prev_clip = safe_clipboard_get(clipboard_get_fn)
+        try:
+            if safe_clipboard_set(text_to_type, clipboard_set_fn):
+                sleeper(0.030)
+                sender(VK_CONTROL, VK_V)
+                sleeper(0.040)
+                parts.append(f"Typed {text_to_type!r}")
+            else:
+                parts.append("Warning: Clipboard unavailable when typing text")
+        finally:
+            safe_clipboard_set(prev_clip, clipboard_set_fn)
+
+    if press_enter:
+        sleeper(0.040)
+        sender(VK_RETURN)
+        parts.append("Pressed Enter")
+
+    return ". ".join(parts)

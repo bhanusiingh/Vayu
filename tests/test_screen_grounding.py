@@ -329,3 +329,128 @@ def test_dark_mode_upscale_rescale_wrapped_multiline_hud_exclusion_and_fallbacks
     assert miss_msg.startswith("Error:")
     assert "@ (" in miss_msg
     assert miss_msg.count("Option ") == 10  # top 10 distinct non-Vayu OCR lines!
+
+
+def test_phase94_scan_screen_targets_click_target_id_scoping_and_xml_500_fallback() -> None:
+    from unittest.mock import MagicMock
+
+    import ollama
+
+    from vayu.config import Settings
+    from vayu.core.agent import _SCOPED_SCREEN_ACTION_TOOL_NAMES, VayuAgent
+    from vayu.core.brain import VayuBrain
+    from vayu.tools.desktop_control import VK_CONTROL, VK_RETURN, VK_V
+    from vayu.tools.screen_grounding import (
+        click_target_id,
+        format_screen_targets_note,
+        scan_screen_targets,
+    )
+    from vayu.vision.capture import CapturedImage
+    from vayu.vision.router import VisionRouter
+
+    # 1. scan_screen_targets combines OCR + UIA, deduplicates within 28px, excludes HUD, numbers 1..N
+    ocr_lines = [
+        {"text": "VayuHUD Header", "x": 650, "y": 20, "w": 120, "h": 18, "cx": 710, "cy": 29},
+        {"text": "Search for products", "x": 400, "y": 110, "w": 180, "h": 24, "cx": 490, "cy": 122},
+        {"text": "B. Stack allocation", "x": 200, "y": 420, "w": 220, "h": 24, "cx": 310, "cy": 432},
+    ]
+    uia_items = [
+        # Duplicate within 28px of OCR "Search for products" (490, 122) vs (495, 125) -> deduped cleanly
+        {"name": "Search Box", "control_type": "Edit", "x": 380, "y": 105, "w": 220, "h": 34, "cx": 495, "cy": 125},
+        {"name": "Submit", "control_type": "Button", "x": 200, "y": 500, "w": 90, "h": 32, "cx": 245, "cy": 516},
+        {"name": "OuterPanel", "control_type": "Pane", "x": 0, "y": 0, "w": 1920, "h": 1080, "cx": 960, "cy": 540},
+    ]
+    targets = scan_screen_targets(
+        max_targets=40,
+        ocr_list_fn=lambda: ocr_lines,
+        uia_list_fn=lambda: uia_items,
+        own_rects_fn=lambda: [(620, 10, 1300, 88)],
+    )
+    assert [t["id"] for t in targets] == [1, 2, 3]
+    assert targets[0]["label"] == "Search Box" and targets[0]["kind"] == "input"
+    assert targets[1]["label"] == "B. Stack allocation"
+    assert targets[2]["label"] == "Submit"
+    assert "VayuHUD" not in format_screen_targets_note(targets)
+
+    # 2. click_target_id clicks + 100ms settle + pastes text preserving clipboard + Enter
+    clip = {"val": "keep me"}
+    combos: list[tuple[int, ...]] = []
+    sleeps: list[float] = []
+    clicks: list[dict[str, Any]] = []
+    res = click_target_id(
+        1,
+        text_to_type="headphones",
+        press_enter=True,
+        targets=targets,
+        click_fn=lambda **kw: clicks.append(kw) or "Clicked left at pixel (495, 125).",
+        clipboard_get_fn=lambda: clip["val"],
+        clipboard_set_fn=lambda s: clip.__setitem__("val", s) or True,
+        send_keys_fn=lambda *vks: combos.append(vks),
+        sleep_fn=sleeps.append,
+    )
+    assert "Clicked target [1]" in res and "Typed 'headphones'" in res and "Pressed Enter" in res
+    assert clicks == [{"action": "click", "x": 495, "y": 125, "button": "left", "coord_space": "pixel"}]
+    assert any(s >= 0.100 for s in sleeps)
+    assert (VK_CONTROL, VK_V) in combos and (VK_RETURN,) in combos
+    assert clip["val"] == "keep me"
+
+    # 3. Vision Scoping: readonly prompt passes ZERO tools; screen_action passes ONLY 5 scoped tools + target list
+    router = VisionRouter()
+    assert router.detect("see my screen and tell me correct answer") == "screen"
+    assert router.needs_click_grid("see my screen and tell me correct answer") is False
+
+    fake_img = CapturedImage(
+        base64_jpeg="ZmFrZV9zY3JlZW4=",
+        width=1280,
+        height=720,
+        source="screen",
+        label="Monitor 1",
+        capture_ms=10.0,
+        size_kb=25.0,
+    )
+    reg = build_default_registry()
+    assert "click_target_id" in reg
+    assert "click_target_id" in _SIDE_EFFECT_TOOLS
+
+    ro_client = MagicMock()
+    ro_client.chat.return_value = iter([
+        {"message": {"role": "assistant", "content": "Answer is B."}, "done": False},
+        {"message": {"role": "assistant", "content": ""}, "done": True, "eval_count": 4, "eval_duration": 40_000_000},
+    ])
+    ro_agent = VayuAgent(
+        brain=VayuBrain(settings=Settings(_env_file=None), client=ro_client),
+        registry=reg,
+        capture_fn=lambda _m: fake_img,
+        scan_targets_fn=lambda _n=40: targets,
+    )
+    list(ro_agent.run_turn("see my screen and tell me correct answer"))
+    assert "tools" not in ro_client.chat.call_args.kwargs
+
+    # Screen action: "search headphones on flipkart" during vision turn -> ONLY 5 scoped tools + numbered targets
+    act_client = MagicMock()
+    act_client.chat.side_effect = [
+        # Attempt 0: XML 500 error
+        ollama.ResponseError("XML syntax error </parameter>", status_code=500),
+        # Attempt 1 (XML retry): ALSO fails XML 500 -> triggers tool-free vision fallback cleanly!
+        ollama.ResponseError("XML syntax error </parameter>", status_code=500),
+        # Attempt 2 (Tool-free fallback vision answer)
+        iter([
+            {"message": {"role": "assistant", "content": "Visual fallback: Option B looks correct."}, "done": False},
+            {"message": {"role": "assistant", "content": ""}, "done": True, "eval_count": 6, "eval_duration": 60_000_000},
+        ]),
+    ]
+    act_agent = VayuAgent(
+        brain=VayuBrain(settings=Settings(_env_file=None), client=act_client),
+        registry=reg,
+        capture_fn=lambda _m: fake_img,
+        scan_targets_fn=lambda _n=40: targets,
+    )
+    ev = list(act_agent.run_turn("search headphones on flipkart", vision_mode="screen"))
+    assert act_client.chat.call_count == 3
+    first_tools = [t["function"]["name"] for t in act_client.chat.call_args_list[0].kwargs["tools"]]
+    assert set(first_tools) == set(_SCOPED_SCREEN_ACTION_TOOL_NAMES)
+    assert len(first_tools) == 5
+    sys_msg = act_client.chat.call_args_list[0].kwargs["messages"][0]["content"]
+    assert '[1] "Search Box"' in sys_msg
+    assert "tools" not in act_client.chat.call_args_list[2].kwargs
+    assert any(e.type == "content" and "Visual fallback" in e.text for e in ev)

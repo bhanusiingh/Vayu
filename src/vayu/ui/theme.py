@@ -88,6 +88,12 @@ def build_hud_stylesheet() -> str:
         selection-background-color: {ACCENT_CYAN};
         selection-color: {BG_PRIMARY};
     }}
+    QLineEdit#VayuCommandInput[ghost_typing="true"] {{
+        border: 1px solid {ACCENT_CYAN};
+        border-radius: 7px;
+        background-color: rgba(56, 189, 248, 20);
+        padding: 5px 6px;
+    }}
 
     QPushButton#VayuIconButton {{
         background-color: transparent;

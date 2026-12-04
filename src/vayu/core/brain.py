@@ -1,4 +1,4 @@
-"""Low-latency streaming Ollama brain client (sync + async)."""
+"""Low-latency streaming Ollama brain client (sync + async) with 16k context guard & retry."""
 
 from __future__ import annotations
 
@@ -18,23 +18,62 @@ from vayu.core.types import Message, StreamEvent, TurnMetrics
 from vayu.memory.context import RollingContextGuard
 
 _INT_PATTERN = re.compile(r"^-?\d+$")
+MAX_TOOL_RESULT_CHARS = 1800
+_PREV_SCREENSHOT_NOTE = "[Previous screenshot omitted]"
 _XML_RECOVERY_NUDGE = (
     "Your previous tool call had invalid XML syntax. Call ONE tool with short plain "
-    "ASCII arguments (2-5 words for click_screen_text)."
+    "ASCII arguments (2-5 words for click_screen_text, or click_target_id)."
 )
+_TOOL_NAME_SPLIT_RE = re.compile(r"[\r\n<\(\s]+")
+
+
+def sanitize_tool_name(raw_name: Any) -> str:
+    """Strip spurious punctuation, brackets, XML closing tags, and whitespace from tool names."""
+    text = str(raw_name or "").strip()
+    if not text:
+        return ""
+    head = _TOOL_NAME_SPLIT_RE.split(text, maxsplit=1)[0].strip()
+    return head.rstrip(")/>")
+
+
+def truncate_tool_output(text: str, max_chars: int = MAX_TOOL_RESULT_CHARS) -> str:
+    """Cap verbose tool outputs to `max_chars` with an explicit truncation marker."""
+    raw = str(text or "")
+    limit = max(64, int(max_chars))
+    if len(raw) <= limit:
+        return raw
+    suffix = "... [truncated]"
+    keep = max(0, limit - len(suffix))
+    return raw[:keep].rstrip() + suffix
 
 
 def is_malformed_tool_xml_error(exc: BaseException) -> bool:
-    """Detect Ollama malformed XML tool-call errors (including HTTP/stream status -1)."""
+    """Detect Ollama malformed XML tool-call errors (HTTP -1 or 500)."""
     msg = str(exc or "").lower()
-    if "xml syntax error" in msg or "closed by </" in msg:
+    if "xml syntax error" in msg or "</parameter>" in msg or "closed by </" in msg:
         return True
     status = getattr(exc, "status_code", None)
-    if (status == -1 or "status code: -1" in msg or "status_code=-1" in msg) and any(
-        tok in msg for tok in ("xml", "parameter", "function", "tool", "<")
-    ):
+    if (
+        status in (-1, 500)
+        or "status code: -1" in msg
+        or "status code: 500" in msg
+        or "status_code=-1" in msg
+        or "status_code=500" in msg
+    ) and any(tok in msg for tok in ("xml", "parameter", "function", "tool", "parse", "<")):
         return True
     return False
+
+
+def is_context_overflow_error(exc: BaseException) -> bool:
+    """Detect Ollama 400 / context-window-exceeded errors."""
+    msg = str(exc or "").lower()
+    status = getattr(exc, "status_code", None)
+    if status == 400 or "status code: 400" in msg or "status_code=400" in msg:
+        return True
+    return any(
+        marker in msg
+        for marker in ("context", "too long", "exceeds", "num_ctx", "prompt is too long")
+    )
 
 
 def _with_xml_recovery_nudge(chat_kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -48,13 +87,184 @@ def _with_xml_recovery_nudge(chat_kwargs: dict[str, Any]) -> dict[str, Any]:
     return updated
 
 
-def resolve_keep_alive(value: str | int | float) -> int | float | str:
-    """Normalize numeric keep_alive strings like '-1' to ints for Ollama's Go API.
+def _strip_historical_images(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Remove base64 images from all messages except the latest user message."""
+    last_user_idx = -1
+    for idx, msg in enumerate(messages):
+        if msg.get("role") == "user":
+            last_user_idx = idx
 
-    Ollama rejects string `"-1"` with `missing unit in duration "-1"`, whereas
-    integer `-1` keeps the model permanently loaded in VRAM. Duration strings
-    such as `"5m"` are passed through unchanged.
-    """
+    cleaned: list[dict[str, Any]] = []
+    for idx, raw in enumerate(messages):
+        item = dict(raw)
+        if idx != last_user_idx and item.get("images"):
+            item.pop("images", None)
+            if not str(item.get("content") or "").strip():
+                item["content"] = _PREV_SCREENSHOT_NOTE
+        cleaned.append(item)
+    return cleaned
+
+
+def _split_non_system_turns(messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    turns: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    for msg in messages:
+        if msg.get("role") == "user" and current:
+            turns.append(current)
+            current = [msg]
+        else:
+            current.append(msg)
+    if current:
+        turns.append(current)
+    return turns
+
+
+def _compact_history_messages(
+    history: list[Message],
+    *,
+    keep_recent_user_turns: int = 2,
+    max_tool_chars: int = MAX_TOOL_RESULT_CHARS,
+) -> list[dict[str, Any]]:
+    """Serialize history while dropping verbose intermediate tool traces beyond last 2 turns."""
+    if not history:
+        return []
+
+    raw_dicts = [m.to_ollama_dict() for m in history]
+    turns = _split_non_system_turns(raw_dicts)
+    cutoff = max(0, len(turns) - max(1, int(keep_recent_user_turns)))
+
+    compacted: list[dict[str, Any]] = []
+    for t_idx, turn in enumerate(turns):
+        if t_idx < cutoff:
+            # Older turn: keep concise user prompt and final assistant text without stale tool traces
+            user_msgs = [dict(m) for m in turn if m.get("role") == "user"]
+            final_asst: dict[str, Any] | None = None
+            for m in reversed(turn):
+                if m.get("role") == "assistant" and str(m.get("content") or "").strip():
+                    final_asst = {"role": "assistant", "content": str(m["content"])}
+                    break
+            for um in user_msgs:
+                um.pop("images", None)
+                if not str(um.get("content") or "").strip():
+                    um["content"] = _PREV_SCREENSHOT_NOTE
+                compacted.append(um)
+            if final_asst is not None:
+                compacted.append(final_asst)
+        else:
+            for m in turn:
+                item = dict(m)
+                if item.get("role") == "tool":
+                    item["content"] = truncate_tool_output(
+                        str(item.get("content") or ""),
+                        max_chars=max_tool_chars,
+                    )
+                compacted.append(item)
+    return compacted
+
+
+def _estimate_prompt_tokens(
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+) -> int:
+    """Conservatively estimate prompt tokens across messages, tool schemas, and active images."""
+    total = 0
+    for msg in messages:
+        content = str(msg.get("content") or "")
+        total += len(content) // 3 + 4
+        if msg.get("tool_calls"):
+            try:
+                total += len(json.dumps(msg["tool_calls"], default=str)) // 3
+            except Exception:
+                total += 64
+        if msg.get("images"):
+            total += 1400 * len(msg["images"])
+
+    if tools:
+        try:
+            total += len(json.dumps(tools, default=str)) // 3
+        except Exception:
+            total += 512 * len(tools)
+    return total
+
+
+def _trim_messages_to_context_budget(
+    messages: list[dict[str, Any]],
+    *,
+    num_ctx: int = 16384,
+    tools: list[dict[str, Any]] | None = None,
+    budget_ratio: float = 0.75,
+    max_tool_chars: int = MAX_TOOL_RESULT_CHARS,
+) -> list[dict[str, Any]]:
+    """Trim oldest non-system turns until estimated prompt tokens stay under `budget_ratio * num_ctx`."""
+    cleaned = _strip_historical_images(messages)
+    for item in cleaned:
+        if item.get("role") == "tool":
+            item["content"] = truncate_tool_output(str(item.get("content") or ""), max_tool_chars)
+
+    system_msgs: list[dict[str, Any]] = []
+    conv_msgs: list[dict[str, Any]] = []
+    for idx, msg in enumerate(cleaned):
+        if idx == 0 and msg.get("role") == "system":
+            system_msgs.append(msg)
+        else:
+            conv_msgs.append(msg)
+
+    budget = max(512, int(num_ctx * float(budget_ratio)))
+    if _estimate_prompt_tokens(system_msgs + conv_msgs, tools=tools) <= budget:
+        return system_msgs + conv_msgs
+
+    turns = _split_non_system_turns(conv_msgs)
+    older_turns = turns[:-1] if len(turns) > 1 else []
+    current_turn = turns[-1] if turns else []
+
+    while older_turns and _estimate_prompt_tokens(
+        system_msgs + [m for t in older_turns for m in t] + current_turn,
+        tools=tools,
+    ) > budget:
+        older_turns.pop(0)
+
+    assembled = system_msgs + [m for t in older_turns for m in t] + list(current_turn)
+    if _estimate_prompt_tokens(assembled, tools=tools) <= budget:
+        return assembled
+
+    # Current turn itself exceeded budget (e.g., giant intermediate tool output): compact tool msgs inside current turn
+    trimmed_current = [dict(m) for m in current_turn]
+    for item in trimmed_current:
+        if item.get("role") == "tool":
+            item["content"] = truncate_tool_output(str(item.get("content") or ""), max_chars=400)
+    assembled = system_msgs + trimmed_current
+    while len(trimmed_current) > 2 and _estimate_prompt_tokens(system_msgs + trimmed_current, tools=tools) > budget:
+        # Never drop the current user message at trimmed_current[0]
+        trimmed_current.pop(1)
+        assembled = system_msgs + trimmed_current
+    return assembled
+
+
+def _with_minimal_context_payload(chat_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Compact payload down to `[system_message, latest_user_message]` after HTTP 400 overflow."""
+    updated = dict(chat_kwargs)
+    msgs = [dict(m) for m in (chat_kwargs.get("messages") or [])]
+    sys_msg = msgs[0] if (msgs and msgs[0].get("role") == "system") else None
+    last_user: dict[str, Any] | None = None
+    for m in reversed(msgs):
+        if m.get("role") == "user":
+            last_user = dict(m)
+            break
+
+    minimal: list[dict[str, Any]] = []
+    if sys_msg is not None:
+        minimal.append(sys_msg)
+    if last_user is not None:
+        minimal.append(last_user)
+    elif msgs:
+        minimal.append(msgs[-1])
+
+    updated["messages"] = minimal
+    return updated
+
+
+def resolve_keep_alive(value: str | int | float) -> int | float | str:
+    """Normalize numeric keep_alive strings like '-1' to ints for Ollama's Go API."""
     if isinstance(value, str):
         stripped = value.strip()
         if _INT_PATTERN.match(stripped):
@@ -93,7 +303,7 @@ def _normalize_tool_call(raw_call: Any) -> dict[str, Any]:
     else:
         arguments = dict(arguments)
 
-    return {"name": str(name), "arguments": arguments}
+    return {"name": sanitize_tool_name(name), "arguments": arguments}
 
 
 class _TurnAccumulator:
@@ -189,7 +399,7 @@ class _TurnAccumulator:
 
 
 class VayuBrain:
-    """Streaming Ollama brain with dynamic think toggle, vision inputs, and VRAM pinning."""
+    """Streaming Ollama brain with dynamic think toggle, vision inputs, 16k guard, and VRAM pinning."""
 
     def __init__(
         self,
@@ -219,7 +429,12 @@ class VayuBrain:
         self.context_guard.clear()
 
     def add_message(self, message: Message) -> None:
-        """Append a message (e.g., a Phase 2 tool result) and enforce the history window."""
+        """Append a message (truncating large tool payloads cleanly) and enforce the history window."""
+        max_chars = int(getattr(self.settings, "TOOL_RESULT_MAX_CHARS", MAX_TOOL_RESULT_CHARS))
+        if message.role == "tool" and len(message.content) > max_chars:
+            message = message.model_copy(
+                update={"content": truncate_tool_output(message.content, max_chars)}
+            )
         self.history.append(message)
         self._trim_history()
 
@@ -334,9 +549,12 @@ class VayuBrain:
         user_msg: Message | None,
         visual_note: str | None = None,
     ) -> Iterator[StreamEvent]:
-        for attempt in range(2):
+        did_xml_retry = False
+        did_ctx_retry = False
+        call_kwargs = chat_kwargs
+
+        while True:
             acc = _TurnAccumulator(start_time=time.perf_counter())
-            call_kwargs = chat_kwargs if attempt == 0 else _with_xml_recovery_nudge(chat_kwargs)
             try:
                 stream = self.client.chat(**call_kwargs)
                 for chunk in stream:
@@ -346,13 +564,20 @@ class VayuBrain:
                 yield acc.build_done_event()
                 return
             except Exception as exc:
-                if attempt == 0 and is_malformed_tool_xml_error(exc):
+                if not did_ctx_retry and is_context_overflow_error(exc):
+                    did_ctx_retry = True
+                    call_kwargs = _with_minimal_context_payload(call_kwargs)
                     continue
-                if attempt == 1:
-                    try:
-                        setattr(exc, "_vayu_xml_retried", True)
-                    except Exception:
-                        pass
+                if not did_xml_retry and is_malformed_tool_xml_error(exc):
+                    did_xml_retry = True
+                    call_kwargs = _with_xml_recovery_nudge(call_kwargs)
+                    continue
+                for attr, flag in (("_vayu_xml_retried", did_xml_retry), ("_vayu_ctx_retried", did_ctx_retry)):
+                    if flag:
+                        try:
+                            setattr(exc, attr, True)
+                        except Exception:
+                            pass
                 raise
 
     async def _run_async_stream(
@@ -362,9 +587,12 @@ class VayuBrain:
         user_msg: Message | None,
         visual_note: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
-        for attempt in range(2):
+        did_xml_retry = False
+        did_ctx_retry = False
+        call_kwargs = chat_kwargs
+
+        while True:
             acc = _TurnAccumulator(start_time=time.perf_counter())
-            call_kwargs = chat_kwargs if attempt == 0 else _with_xml_recovery_nudge(chat_kwargs)
             try:
                 stream = await self.async_client.chat(**call_kwargs)
                 async for chunk in stream:
@@ -374,13 +602,20 @@ class VayuBrain:
                 yield acc.build_done_event()
                 return
             except Exception as exc:
-                if attempt == 0 and is_malformed_tool_xml_error(exc):
+                if not did_ctx_retry and is_context_overflow_error(exc):
+                    did_ctx_retry = True
+                    call_kwargs = _with_minimal_context_payload(call_kwargs)
                     continue
-                if attempt == 1:
-                    try:
-                        setattr(exc, "_vayu_xml_retried", True)
-                    except Exception:
-                        pass
+                if not did_xml_retry and is_malformed_tool_xml_error(exc):
+                    did_xml_retry = True
+                    call_kwargs = _with_xml_recovery_nudge(call_kwargs)
+                    continue
+                for attr, flag in (("_vayu_xml_retried", did_xml_retry), ("_vayu_ctx_retried", did_ctx_retry)):
+                    if flag:
+                        try:
+                            setattr(exc, attr, True)
+                        except Exception:
+                            pass
                 raise
 
     def _prepare_chat_call(
@@ -403,15 +638,31 @@ class VayuBrain:
             prompt_parts.append(extra_system_context.strip())
         system_content = "\n\n".join(prompt_parts)
 
+        max_tool_chars = int(getattr(self.settings, "TOOL_RESULT_MAX_CHARS", MAX_TOOL_RESULT_CHARS))
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_content}]
-        for msg in self.history:
-            messages.append(msg.to_ollama_dict())
+        messages.extend(
+            _compact_history_messages(
+                self.history,
+                keep_recent_user_turns=2,
+                max_tool_chars=max_tool_chars,
+            )
+        )
         if user_msg is not None:
             messages.append(user_msg.to_ollama_dict())
 
+        budget_ratio = float(getattr(self.settings, "CONTEXT_BUDGET_RATIO", 0.75))
+        effective_tools = tools if tools else None
+        trimmed_messages = _trim_messages_to_context_budget(
+            messages,
+            num_ctx=self.settings.NUM_CTX,
+            tools=effective_tools,
+            budget_ratio=budget_ratio,
+            max_tool_chars=max_tool_chars,
+        )
+
         chat_kwargs: dict[str, Any] = {
             "model": self.settings.MODEL_NAME,
-            "messages": messages,
+            "messages": trimmed_messages,
             "stream": True,
             "think": use_think,
             "keep_alive": resolve_keep_alive(self.settings.KEEP_ALIVE),
@@ -420,8 +671,8 @@ class VayuBrain:
                 "temperature": self.settings.TEMPERATURE,
             },
         }
-        if tools is not None:
-            chat_kwargs["tools"] = tools
+        if effective_tools:
+            chat_kwargs["tools"] = effective_tools
 
         return user_msg, chat_kwargs
 

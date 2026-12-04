@@ -733,15 +733,17 @@ class VoiceSession:
             self.settings.VOICE_MIC_BARGE_IN
             and (not self.settings.VOICE_INTERRUPT_ENABLED or self.mic_barge_in_probe is not None)
         )
+        barge_rate = 16000
+        barge_block = 1280
         if use_legacy_rms and self.mic_barge_in_probe is None:
             try:
-                mic_stream = sd.InputStream(
-                    samplerate=16000,
-                    channels=1,
+                from vayu.voice.audio import open_resilient_input_stream
+
+                mic_stream, barge_rate, _barge_ch, barge_block, _ha = open_resilient_input_stream(
+                    target_rate=16000,
+                    blocksize_target=1280,
                     dtype="int16",
-                    blocksize=1280,
                 )
-                mic_stream.start()
             except Exception:
                 mic_stream = None
 
@@ -763,9 +765,9 @@ class VoiceSession:
                     rms = 0.0
                     if self.mic_barge_in_probe is not None:
                         rms = self.mic_barge_in_probe()
-                    elif mic_stream is not None and mic_stream.read_available >= 1280:
-                        data, _ = mic_stream.read(1280)
-                        rms = compute_rms(data[:, 0])
+                    elif mic_stream is not None and mic_stream.read_available >= barge_block:
+                        data, _ = mic_stream.read(barge_block)
+                        rms = compute_rms(data)
                     if rms >= 1200.0:
                         consecutive_loud += 1
                         if consecutive_loud >= 2:

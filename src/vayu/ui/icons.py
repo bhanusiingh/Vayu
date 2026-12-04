@@ -186,6 +186,31 @@ def render_vector_pixmap(
         painter.setBrush(c)
         painter.drawEllipse(QPointF(s * 0.50, s * 0.69), s * 0.055, s * 0.055)
 
+    elif name == "quick_answer":
+        # Crisp monochrome lightning/spark eye glyph for one-press Quick Vision Answer (F9)
+        path = QPainterPath()
+        path.moveTo(QPointF(s * 0.56, s * 0.14))
+        path.lineTo(QPointF(s * 0.28, s * 0.54))
+        path.lineTo(QPointF(s * 0.48, s * 0.54))
+        path.lineTo(QPointF(s * 0.42, s * 0.86))
+        path.lineTo(QPointF(s * 0.72, s * 0.44))
+        path.lineTo(QPointF(s * 0.52, s * 0.44))
+        path.closeSubpath()
+        painter.setBrush(QColor(c.red(), c.green(), c.blue(), 42))
+        painter.drawPath(path)
+
+    elif name == "quick_click":
+        # Crisp monochrome crosshair target ring for one-press Quick Vision Click (F10)
+        center = QPointF(s * 0.50, s * 0.50)
+        painter.drawEllipse(center, s * 0.28, s * 0.28)
+        painter.drawLine(QPointF(s * 0.50, s * 0.12), QPointF(s * 0.50, s * 0.30))
+        painter.drawLine(QPointF(s * 0.50, s * 0.70), QPointF(s * 0.50, s * 0.88))
+        painter.drawLine(QPointF(s * 0.12, s * 0.50), QPointF(s * 0.30, s * 0.50))
+        painter.drawLine(QPointF(s * 0.70, s * 0.50), QPointF(s * 0.88, s * 0.50))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(c)
+        painter.drawEllipse(center, s * 0.09, s * 0.09)
+
     painter.end()
     return pixmap
 

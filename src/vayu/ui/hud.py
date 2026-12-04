@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.wintypes as wintypes
+import sys
 import weakref
 from typing import Any
 
@@ -29,6 +32,7 @@ from PySide6.QtGui import (
     QMouseEvent,
     QPainter,
     QPaintEvent,
+    QResizeEvent,
     QShortcut,
     QShowEvent,
 )
@@ -53,14 +57,23 @@ from vayu.ui import theme
 from vayu.ui.animations import RimGlowController, VayuWaveOverlay
 from vayu.ui.controller import VayuUIController
 from vayu.ui.cursor_overlay import VayuCursorOverlay
+from vayu.ui.flow_layout import FlowLayout
 from vayu.ui.hotkeys import format_hotkey_label
 from vayu.ui.icons import VayuStateOrb, render_vector_icon
-from vayu.ui.markdown_blocks import CodeBlockCard, markdown_prose_to_html, parse_response_blocks
+from vayu.ui.markdown_blocks import (
+    CodeBlockCard,
+    markdown_prose_to_html,
+    parse_response_blocks,
+    soft_break_long_tokens,
+)
 from vayu.ui.stealth import (
+    MA_NOACTIVATE,
     StealthResult,
+    WM_MOUSEACTIVATE,
     apply_stealth_to_widget,
     apply_stealth_window_styles,
     enforce_topmost,
+    show_window_no_activate,
 )
 
 
@@ -69,10 +82,12 @@ class _TurnDisplayWidget(QWidget):
 
     def __init__(self, user_text: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._raw_assistant = ""
         self._raw_thinking = ""
         self._segment_widgets: list[tuple[str, str, QWidget]] = []  # (kind, lang, widget)
         self._render_dirty = False
+        self._max_content_w: int = theme.HUD_WIDTH - 48
 
         self._render_timer = QTimer(self)
         self._render_timer.setSingleShot(True)
@@ -85,64 +100,86 @@ class _TurnDisplayWidget(QWidget):
 
         # User right-aligned slate bubble
         user_row = QHBoxLayout()
-        user_row.setContentsMargins(48, 0, 0, 0)
+        user_row.setContentsMargins(24, 0, 0, 0)
         user_row.addStretch(1)
-        user_bubble = QFrame(self)
-        user_bubble.setObjectName("VayuUserBubble")
-        ub_layout = QHBoxLayout(user_bubble)
+        self._user_bubble = QFrame(self)
+        self._user_bubble.setObjectName("VayuUserBubble")
+        self._user_bubble.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        ub_layout = QHBoxLayout(self._user_bubble)
         ub_layout.setContentsMargins(10, 6, 10, 6)
-        user_lbl = QLabel(user_text, user_bubble)
-        user_lbl.setObjectName("VayuUserText")
-        user_lbl.setWordWrap(True)
-        user_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        ub_layout.addWidget(user_lbl)
-        user_row.addWidget(user_bubble)
+        self._user_lbl = QLabel(soft_break_long_tokens(user_text), self._user_bubble)
+        self._user_lbl.setObjectName("VayuUserText")
+        self._user_lbl.setWordWrap(True)
+        self._user_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        ub_layout.addWidget(self._user_lbl)
+        user_row.addWidget(self._user_bubble)
         root.addLayout(user_row)
 
-        # Compact inline pill row (Fast-Path / Tool / Vision)
+        # Wrapping inline badge container (Fast-Path / Tool / Vision)
         self._pills_widget = QWidget(self)
-        self._pills_layout = QHBoxLayout(self._pills_widget)
-        self._pills_layout.setContentsMargins(0, 0, 0, 0)
-        self._pills_layout.setSpacing(6)
-        self._pills_layout.addStretch(1)
+        self._pills_widget.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._pills_layout = FlowLayout(self._pills_widget, margin=0, h_spacing=6, v_spacing=4)
         self._pills_widget.hide()
         root.addWidget(self._pills_widget)
 
         # Optional deep thinking note
         self._thinking_lbl = QLabel("", self)
         self._thinking_lbl.setObjectName("VayuThinkingLabel")
+        self._thinking_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._thinking_lbl.setWordWrap(True)
         self._thinking_lbl.hide()
         root.addWidget(self._thinking_lbl)
 
         # Dynamic assistant response stack (prose QLabels + CodeBlockCards)
         self._resp_widget = QWidget(self)
+        self._resp_widget.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._resp_layout = QVBoxLayout(self._resp_widget)
         self._resp_layout.setContentsMargins(0, 0, 0, 0)
         self._resp_layout.setSpacing(6)
         root.addWidget(self._resp_widget)
+        self.set_max_content_width(self._max_content_w)
+
+    def set_max_content_width(self, width: int) -> None:
+        w = max(160, int(width))
+        self._max_content_w = w
+        self.setMaximumWidth(w)
+        self._user_bubble.setMaximumWidth(max(120, w - 24))
+        self._user_lbl.setMaximumWidth(max(100, w - 46))
+        self._pills_widget.setMaximumWidth(w)
+        self._thinking_lbl.setMaximumWidth(w)
+        self._resp_widget.setMaximumWidth(w)
+        for _kind, _lang, seg_w in self._segment_widgets:
+            seg_w.setMaximumWidth(w)
+        for pill in self._pills_widget.findChildren(QLabel):
+            pill.setMaximumWidth(max(120, w - 4))
+        self._pills_layout.invalidate()
+        self._pills_widget.updateGeometry()
 
     @property
     def assistant_text(self) -> str:
         return self._raw_assistant
 
     def add_pill(self, text: str, accent: str) -> None:
-        pill = QLabel(text, self._pills_widget)
+        pill = QLabel(soft_break_long_tokens(text), self._pills_widget)
+        pill.setWordWrap(True)
+        pill.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        pill.setMaximumWidth(max(120, self._max_content_w - 4))
         pill.setStyleSheet(
             f"background-color: {theme.BG_ELEVATED}; color: {accent}; "
             f"border: 1px solid {accent}; border-radius: 6px; "
             f"font-size: 11px; font-weight: 600; padding: 2px 7px;"
         )
-        idx = max(0, self._pills_layout.count() - 1)
-        self._pills_layout.insertWidget(idx, pill)
+        self._pills_layout.addWidget(pill)
         self._pills_widget.show()
+        self._pills_layout.invalidate()
+        self._pills_widget.updateGeometry()
 
     def append_thinking(self, delta: str) -> None:
         self._raw_thinking += delta
         preview = " ".join(self._raw_thinking.split())
         if len(preview) > 220:
             preview = "..." + preview[-217:]
-        self._thinking_lbl.setText(f"Thinking: {preview}")
+        self._thinking_lbl.setText(f"Thinking: {soft_break_long_tokens(preview)}")
         self._thinking_lbl.show()
 
     def append_content(self, delta: str) -> None:
@@ -170,9 +207,11 @@ class _TurnDisplayWidget(QWidget):
                 if existing_kind == seg.kind:
                     if seg.kind == "prose" and isinstance(widget, QLabel):
                         widget.setText(markdown_prose_to_html(seg.text))
+                        widget.setMaximumWidth(self._max_content_w)
                         continue
                     if seg.kind == "code" and isinstance(widget, CodeBlockCard):
                         widget.set_code(seg.text, seg.language or existing_lang)
+                        widget.setMaximumWidth(self._max_content_w)
                         self._segment_widgets[idx] = ("code", seg.language, widget)
                         continue
                 # Type changed (rare); rebuild tail cleanly from idx onward
@@ -181,6 +220,8 @@ class _TurnDisplayWidget(QWidget):
             if seg.kind == "prose":
                 lbl = QLabel(markdown_prose_to_html(seg.text), self._resp_widget)
                 lbl.setObjectName("VayuProseLabel")
+                lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+                lbl.setMaximumWidth(self._max_content_w)
                 lbl.setWordWrap(True)
                 lbl.setTextFormat(Qt.TextFormat.RichText)
                 lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -188,6 +229,7 @@ class _TurnDisplayWidget(QWidget):
                 self._segment_widgets.append(("prose", "", lbl))
             else:
                 card = CodeBlockCard(seg.text, language=seg.language or "Code", parent=self._resp_widget)
+                card.setMaximumWidth(self._max_content_w)
                 self._resp_layout.addWidget(card)
                 self._segment_widgets.append(("code", seg.language, card))
 
@@ -232,6 +274,12 @@ class _SuppressNativeTooltipFilter(QObject):
             ev_type = event.type()
             if ev_type == QEvent.Type.ToolTip:
                 return True
+            if ev_type == QEvent.Type.MouseButtonPress:
+                if watched is getattr(hud, "_input", None) and hud.is_no_activate_mode:
+                    hud.set_ghost_typing_active(not hud.is_ghost_typing_active)
+                    return True
+                if hud.is_ghost_typing_active:
+                    hud.set_ghost_typing_active(False)
             if ev_type == QEvent.Type.ChildAdded:
                 child = event.child() if hasattr(event, "child") else None
                 if isinstance(child, QWidget) and _qt_is_valid(child) and child not in self._watched:
@@ -289,6 +337,7 @@ class VayuHUD(QWidget):
         self._is_shortcuts_open = False
         self._compact_geometry: QRect | None = None
         self._click_banner_active = False
+        self._ghost_typing_active = False
         self._active_inline_hint = ""
         self._hovered_hint_ref: weakref.ref[QWidget] | None = None
         self._shortcut_dots: list[tuple[tuple[str, ...], QLabel]] = []
@@ -299,18 +348,26 @@ class VayuHUD(QWidget):
 
         self.setObjectName("VayuHudRoot")
         self.setWindowTitle(str(self.controller.settings.HUD_STEALTH_WINDOW_TITLE))
-        self.setWindowFlags(
+        flags = (
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
         )
+        if self._is_no_activate_mode():
+            flags |= Qt.WindowType.WindowDoesNotAcceptFocus
+        self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        if self._is_no_activate_mode():
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setWindowOpacity(float(self.controller.settings.HUD_OPACITY))
 
         self._stealth_result: StealthResult = StealthResult(applied=False)
         self._click_through: bool = False
+        keepalive_ms = max(
+            0, int(getattr(self.controller.settings, "HUD_TOPMOST_KEEPALIVE_MS", 180))
+        )
         self._topmost_timer = QTimer(self)
-        self._topmost_timer.setInterval(2000)
+        self._topmost_timer.setInterval(keepalive_ms if keepalive_ms > 0 else 180)
         self._topmost_timer.timeout.connect(self._on_topmost_tick)
 
         self._rim_glow = RimGlowController(self)
@@ -343,18 +400,30 @@ class VayuHUD(QWidget):
         # --- Compact Top Bar ---
         top_bar = QHBoxLayout()
         top_bar.setContentsMargins(0, 1, 0, 1)
-        top_bar.setSpacing(6)
+        top_bar.setSpacing(4)
 
-        self._orb = VayuStateOrb(self._container, size=30)
+        self._orb = VayuStateOrb(self._container, size=28)
         top_bar.addWidget(self._orb)
 
-        ptt_hint = format_hotkey_label(self.controller.settings.HUD_PTT_HOTKEY)
-        vision_hint = format_hotkey_label(self.controller.settings.HUD_VISION_HOTKEY)
-        hide_hint = format_hotkey_label(self.controller.settings.HUD_HOTKEY)
+        cfg = self.controller.settings
+        is_single = str(getattr(cfg, "HOTKEY_PROFILE", "single_key")).strip().lower() != "legacy"
+        ptt_hint = format_hotkey_label(cfg.HOTKEY_PTT if is_single else cfg.HUD_PTT_HOTKEY)
+        vision_hint = format_hotkey_label(
+            cfg.HOTKEY_QUICK_VISION if is_single else cfg.HUD_VISION_HOTKEY
+        )
+        click_hint = format_hotkey_label(cfg.HOTKEY_QUICK_CLICK)
+        hide_hint = format_hotkey_label(cfg.HOTKEY_TOGGLE_HUD if is_single else cfg.HUD_HOTKEY)
 
         self._input = QLineEdit(self._container)
         self._input.setObjectName("VayuCommandInput")
-        self._input.setPlaceholderText(f"Ask Vayu, run a command, or press {ptt_hint} to speak...")
+        self._input.setProperty("ghost_typing", "false")
+        if self._is_no_activate_mode():
+            self._input.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self._input.setPlaceholderText(
+                f"Click to Ghost-Type, {ptt_hint} voice, {vision_hint} answer, {click_hint} click..."
+            )
+        else:
+            self._input.setPlaceholderText(f"Ask Vayu, run a command, or press {ptt_hint} to speak...")
         self._input.returnPressed.connect(self._on_input_submit)
         top_bar.addWidget(self._input, 1)
 
@@ -374,6 +443,22 @@ class VayuHUD(QWidget):
         )
         self._hands_free_btn.clicked.connect(self.controller.toggle_hands_free)
         top_bar.addWidget(self._hands_free_btn)
+
+        self._quick_vision_btn = self._make_icon_btn(
+            "quick_answer",
+            f"Quick Answer · {vision_hint} (Zero Focus Loss)",
+            theme.ACCENT_CYAN,
+        )
+        self._quick_vision_btn.clicked.connect(self.controller.quick_vision_answer_async)
+        top_bar.addWidget(self._quick_vision_btn)
+
+        self._quick_click_btn = self._make_icon_btn(
+            "quick_click",
+            f"Quick Click · {click_hint} (Auto-Select Option)",
+            theme.TEXT_SECONDARY,
+        )
+        self._quick_click_btn.clicked.connect(self.controller.quick_vision_click_async)
+        top_bar.addWidget(self._quick_click_btn)
 
         self._screen_btn = self._make_icon_btn(
             "screen",
@@ -437,6 +522,7 @@ class VayuHUD(QWidget):
 
         self._click_banner = QLabel("", self._container)
         self._click_banner.setObjectName("VayuClickBanner")
+        self._click_banner.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._click_banner.setWordWrap(True)
         self._click_banner.hide()
         main_layout.addWidget(self._click_banner)
@@ -464,6 +550,7 @@ class VayuHUD(QWidget):
 
         self._body_content = QWidget(self._scroll)
         self._body_content.setObjectName("VayuBodyContent")
+        self._body_content.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._body_layout = QVBoxLayout(self._body_content)
         self._body_layout.setContentsMargins(2, 4, 6, 4)
         self._body_layout.setSpacing(6)
@@ -617,6 +704,67 @@ class VayuHUD(QWidget):
         self._sync_hud_height(expanded=False)
         self._position_for_show(fresh_show=True)
 
+    def _is_no_activate_mode(self) -> bool:
+        s = self.controller.settings
+        return bool(getattr(s, "HUD_NO_ACTIVATE_MODE", False)) or bool(
+            getattr(s, "HUD_NO_ACTIVATE_ON_SHOW", False)
+        )
+
+    @property
+    def is_no_activate_mode(self) -> bool:
+        return self._is_no_activate_mode()
+
+    @property
+    def is_ghost_typing_active(self) -> bool:
+        return self._ghost_typing_active
+
+    def set_ghost_typing_active(self, active: bool) -> bool:
+        """Toggle focus-free keyboard capture into `VayuHUD` prompt input without activation."""
+        next_state = bool(active)
+        if self._ghost_typing_active == next_state:
+            return self._ghost_typing_active
+        self._ghost_typing_active = next_state
+        self._input.setProperty("ghost_typing", "true" if next_state else "false")
+        self._input.style().unpolish(self._input)
+        self._input.style().polish(self._input)
+        self._input.update()
+        if next_state:
+            self._show_inline_hint(
+                "Ghost Typing ON · Type command, Enter sends, Esc exits",
+                source=self._input,
+            )
+        else:
+            self._clear_inline_hint(source=self._input)
+        return self._ghost_typing_active
+
+    def handle_ghost_hook_key(self, kind: str, text: str = "") -> None:
+        """Route a swallowed `WH_KEYBOARD_LL` key into `_input` when Ghost Typing is active."""
+        if not self._ghost_typing_active:
+            return
+        if kind == "char" and text:
+            self._input.insert(text)
+        elif kind == "backspace":
+            self._input.backspace()
+        elif kind == "enter":
+            self._on_input_submit()
+        elif kind == "esc":
+            self.set_ghost_typing_active(False)
+
+    def nativeEvent(self, eventType, message):  # noqa: N802
+        if sys.platform == "win32" and self._is_no_activate_mode():
+            try:
+                ev = bytes(eventType)
+            except Exception:
+                ev = b""
+            if ev in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+                try:
+                    msg = wintypes.MSG.from_address(int(message))
+                    if int(msg.message) == WM_MOUSEACTIVATE:
+                        return True, MA_NOACTIVATE
+                except Exception:
+                    pass
+        return super().nativeEvent(eventType, message)
+
     @property
     def is_expanded(self) -> bool:
         return (not self._scroll.isHidden()) or (not self._confirm_card.isHidden())
@@ -675,15 +823,21 @@ class VayuHUD(QWidget):
 
     def _install_filter_on_tree(self, root: QWidget) -> None:
         flt = getattr(self, "_tooltip_filter", None)
+        no_act = self._is_no_activate_mode()
         if flt is None or not _qt_is_valid(flt) or not _qt_is_valid(root):
             return
+        if no_act and isinstance(root, (QPushButton, QLineEdit)):
+            root.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         if not flt.is_watched(root):
             flt.mark_watched(root)
             root.installEventFilter(flt)
         for child in root.findChildren(QWidget):
-            if _qt_is_valid(child) and not flt.is_watched(child):
-                flt.mark_watched(child)
-                child.installEventFilter(flt)
+            if _qt_is_valid(child):
+                if no_act and isinstance(child, (QPushButton, QLineEdit)):
+                    child.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                if not flt.is_watched(child):
+                    flt.mark_watched(child)
+                    child.installEventFilter(flt)
 
     def _install_zero_leak_filters(self) -> None:
         self._install_filter_on_tree(self)
@@ -726,25 +880,51 @@ class VayuHUD(QWidget):
         grid.setVerticalSpacing(5)
 
         s = self.controller.settings
-        entries: list[tuple[str, str, tuple[str, ...]]] = [
-            (format_hotkey_label(s.HUD_HOTKEY), "Show / Hide HUD", (s.HUD_HOTKEY,)),
-            (format_hotkey_label(s.HUD_PTT_HOTKEY), "Push-to-Talk", (s.HUD_PTT_HOTKEY,)),
-            (format_hotkey_label(s.HUD_VISION_HOTKEY), "Passive Screen Vision", (s.HUD_VISION_HOTKEY,)),
-            (
-                format_hotkey_label(s.HUD_CLICK_THROUGH_HOTKEY),
-                "Click-Through Pass-Through",
-                (s.HUD_CLICK_THROUGH_HOTKEY,),
-            ),
-            (
-                "Ctrl+Alt+Up / Down",
-                "Opacity Up / Down",
-                (s.HUD_OPACITY_UP_HOTKEY, s.HUD_OPACITY_DOWN_HOTKEY),
-            ),
-            (format_hotkey_label(s.HUD_PANIC_HOTKEY), "Panic Hide", (s.HUD_PANIC_HOTKEY,)),
-            (format_hotkey_label(s.HUD_QUIT_HOTKEY), "Quit Vayu", (s.HUD_QUIT_HOTKEY,)),
-            ("F11", "Full-Screen Workspace", ()),
-            ("Esc", "Stop Speech / Hide", ()),
-        ]
+        profile = str(getattr(s, "HOTKEY_PROFILE", "single_key")).strip().lower()
+        if profile == "legacy":
+            entries: list[tuple[str, str, tuple[str, ...]]] = [
+                (format_hotkey_label(s.HUD_HOTKEY), "Show / Hide HUD", (s.HUD_HOTKEY,)),
+                (format_hotkey_label(s.HUD_PTT_HOTKEY), "Push-to-Talk", (s.HUD_PTT_HOTKEY,)),
+                (format_hotkey_label(s.HUD_VISION_HOTKEY), "Passive Screen Vision", (s.HUD_VISION_HOTKEY,)),
+                (
+                    format_hotkey_label(s.HUD_CLICK_THROUGH_HOTKEY),
+                    "Click-Through Pass-Through",
+                    (s.HUD_CLICK_THROUGH_HOTKEY,),
+                ),
+                (
+                    "Ctrl+Alt+Up / Down",
+                    "Opacity Up / Down",
+                    (s.HUD_OPACITY_UP_HOTKEY, s.HUD_OPACITY_DOWN_HOTKEY),
+                ),
+                (format_hotkey_label(s.HUD_PANIC_HOTKEY), "Panic Hide", (s.HUD_PANIC_HOTKEY,)),
+                (format_hotkey_label(s.HUD_QUIT_HOTKEY), "Quit Vayu", (s.HUD_QUIT_HOTKEY,)),
+                ("F11", "Full-Screen Workspace", ()),
+                ("Esc", "Stop Speech / Hide", ()),
+            ]
+        else:
+            entries = [
+                (format_hotkey_label(s.HOTKEY_TOGGLE_HUD), "Show / Hide HUD", (s.HOTKEY_TOGGLE_HUD,)),
+                (
+                    format_hotkey_label(s.HOTKEY_QUICK_VISION),
+                    "Quick Answer (Vision)",
+                    (s.HOTKEY_QUICK_VISION,),
+                ),
+                (
+                    format_hotkey_label(s.HOTKEY_QUICK_CLICK),
+                    "Quick Click Option",
+                    (s.HOTKEY_QUICK_CLICK,),
+                ),
+                (format_hotkey_label(s.HOTKEY_PTT), "Push-to-Talk", (s.HOTKEY_PTT,)),
+                (
+                    format_hotkey_label(s.HOTKEY_PASS_THROUGH),
+                    "Click-Through Pass-Through",
+                    (s.HOTKEY_PASS_THROUGH,),
+                ),
+                (format_hotkey_label(s.HOTKEY_PANIC_HIDE), "Panic Hide", (s.HOTKEY_PANIC_HIDE,)),
+                (format_hotkey_label(s.HOTKEY_QUIT), "Quit Vayu", (s.HOTKEY_QUIT,)),
+                ("F1 / F11", "Shortcuts / Full-Screen", ()),
+                ("Esc", "Stop Speech / Exit Type", ()),
+            ]
 
         self._shortcut_dots.clear()
         for idx, (key_text, desc_text, config_keys) in enumerate(entries):
@@ -802,11 +982,13 @@ class VayuHUD(QWidget):
     ) -> QPushButton:
         btn = QPushButton(self._container)
         btn.setObjectName("VayuIconButton")
-        btn.setIcon(render_vector_icon(icon_name, color=color, size=17))
-        btn.setIconSize(QSize(17, 17))
-        btn.setFixedSize(30, 30)
+        btn.setIcon(render_vector_icon(icon_name, color=color, size=16))
+        btn.setIconSize(QSize(16, 16))
+        btn.setFixedSize(28, 28)
         self._set_inline_hint_prop(btn, hint)
         btn.setCheckable(checkable)
+        if self._is_no_activate_mode():
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         return btn
 
@@ -1028,9 +1210,9 @@ class VayuHUD(QWidget):
     def _apply_native_stealth(self, *, force_no_activate: bool | None = None) -> StealthResult:
         settings = self.controller.settings
         no_activate = (
-            bool(settings.HUD_NO_ACTIVATE_ON_SHOW)
+            self._is_no_activate_mode()
             if force_no_activate is None
-            else bool(force_no_activate)
+            else bool(force_no_activate or self._is_no_activate_mode())
         )
         opacity = getattr(self, "_hud_opacity", float(settings.HUD_OPACITY))
         if self.testAttribute(Qt.WidgetAttribute.WA_WState_Created):
@@ -1093,8 +1275,23 @@ class VayuHUD(QWidget):
         self._update_stealth_badge()
         self._refresh_shortcut_dots()
 
+    def _start_topmost_keepalive(self) -> None:
+        keepalive_ms = max(
+            0, int(getattr(self.controller.settings, "HUD_TOPMOST_KEEPALIVE_MS", 180))
+        )
+        if keepalive_ms <= 0:
+            self._topmost_timer.stop()
+            return
+        if self._topmost_timer.interval() != keepalive_ms:
+            self._topmost_timer.setInterval(keepalive_ms)
+        if not self._topmost_timer.isActive():
+            self._topmost_timer.start()
+
     def _on_topmost_tick(self) -> None:
-        if not self.isVisible():
+        keepalive_ms = max(
+            0, int(getattr(self.controller.settings, "HUD_TOPMOST_KEEPALIVE_MS", 180))
+        )
+        if not self.isVisible() or keepalive_ms <= 0:
             self._topmost_timer.stop()
             return
         enforce_topmost(int(self.winId()), no_activate=True)
@@ -1102,12 +1299,30 @@ class VayuHUD(QWidget):
     def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
         super().showEvent(event)
         self._apply_native_stealth()
-        if not self._topmost_timer.isActive():
-            self._topmost_timer.start()
+        self._start_topmost_keepalive()
 
     def hideEvent(self, event: QHideEvent) -> None:  # noqa: N802
         self._topmost_timer.stop()
         super().hideEvent(event)
+
+    def _sync_body_content_width(self) -> None:
+        if not hasattr(self, "_scroll") or not hasattr(self, "_body_content"):
+            return
+        vw = self._scroll.viewport().width()
+        if vw <= 40:
+            vw = max(200, self.width() - 36)
+        self._body_content.setMinimumWidth(0)
+        self._body_content.setMaximumWidth(vw)
+        turn_w = max(140, vw - 10)
+        for turn in self._turns:
+            turn.set_max_content_width(turn_w)
+        bar = self._scroll.horizontalScrollBar()
+        if bar is not None:
+            bar.setValue(0)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._sync_body_content_width()
 
     def _sync_hud_height(self, *, expanded: bool) -> None:
         if self._is_fullscreen:
@@ -1115,6 +1330,7 @@ class VayuHUD(QWidget):
             self._scroll.show()
             self._hint_strip.show()
             self._footer_widget.show()
+            self._sync_body_content_width()
             return
 
         click_h = (self._click_banner.sizeHint().height() + 8) if self._click_banner_active else 0
@@ -1131,6 +1347,7 @@ class VayuHUD(QWidget):
 
         self._body_divider.show()
         self._scroll.show()
+        self._sync_body_content_width()
 
         self._body_content.adjustSize()
         content_h = self._body_content.sizeHint().height()
@@ -1217,15 +1434,30 @@ class VayuHUD(QWidget):
 
     def _present_hud(self, *, no_activate: bool) -> None:
         was_visible = self.isVisible()
+        eff_no_activate = bool(no_activate or self._is_no_activate_mode())
         self.capture_external_foreground()
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, no_activate)
+        if bool(self.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus) != eff_no_activate:
+            self.setWindowFlag(Qt.WindowType.WindowDoesNotAcceptFocus, eff_no_activate)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, eff_no_activate)
+
+        if eff_no_activate:
+            apply_stealth_window_styles(
+                int(self.winId()),
+                click_through=self._click_through,
+                no_activate=True,
+            )
+
         if was_visible:
             self.show()
-            self.raise_()
-            self._apply_native_stealth(force_no_activate=no_activate)
-            if not no_activate:
+            if eff_no_activate:
+                show_window_no_activate(int(self.winId()))
+            else:
+                self.raise_()
+            self._apply_native_stealth(force_no_activate=eff_no_activate)
+            if not eff_no_activate:
                 self.activateWindow()
                 self._input.setFocus()
+            self._start_topmost_keepalive()
             self.controller.set_hud_visible(True)
             return
 
@@ -1246,8 +1478,11 @@ class VayuHUD(QWidget):
             self.move(start_pos)
             self.setWindowOpacity(0.0)
             self.show()
-            self.raise_()
-            self._apply_native_stealth(force_no_activate=no_activate)
+            if eff_no_activate:
+                show_window_no_activate(int(self.winId()))
+            else:
+                self.raise_()
+            self._apply_native_stealth(force_no_activate=eff_no_activate)
             self.setWindowOpacity(0.0)
             self._opacity_anim.setStartValue(0.0)
             self._opacity_anim.setEndValue(target_opacity)
@@ -1264,12 +1499,22 @@ class VayuHUD(QWidget):
             self.move(target_pos)
             self.setWindowOpacity(target_opacity)
             self.show()
-            self.raise_()
-            self._apply_native_stealth(force_no_activate=no_activate)
+            if eff_no_activate:
+                show_window_no_activate(
+                    int(self.winId()),
+                    x=target_pos.x(),
+                    y=target_pos.y(),
+                    width=self.width(),
+                    height=self.height(),
+                )
+            else:
+                self.raise_()
+            self._apply_native_stealth(force_no_activate=eff_no_activate)
 
-        if not no_activate:
+        if not eff_no_activate:
             self.activateWindow()
             self._input.setFocus()
+        self._start_topmost_keepalive()
         self.controller.set_hud_visible(True)
 
     def show_passive(self) -> None:
@@ -1277,16 +1522,18 @@ class VayuHUD(QWidget):
         self._present_hud(no_activate=True)
 
     def show_and_focus(self, *, focus: bool | None = None) -> None:
-        """Show HUD centered/positioned, focusing unless no-activate is configured."""
-        should_focus = (
-            not bool(self.controller.settings.HUD_NO_ACTIVATE_ON_SHOW)
-            if focus is None
-            else bool(focus)
-        )
+        """Show HUD centered/positioned; preserves zero OS focus loss when Ghost Mode is enabled."""
+        if self._is_no_activate_mode():
+            self._present_hud(no_activate=True)
+            return
+        should_focus = True if focus is None else bool(focus)
         self._present_hud(no_activate=not should_focus)
 
     def hide_to_tray(self) -> None:
         """Collapse out of the way cleanly into the Windows System Tray or hidden state."""
+        self.set_ghost_typing_active(False)
+        if hasattr(self, "_topmost_timer"):
+            self._topmost_timer.stop()
         self._stop_summon_animations(restore_opacity=True)
         self._rim_glow.stop()
         self._wave_overlay.stop()
@@ -1297,7 +1544,7 @@ class VayuHUD(QWidget):
         """Show/focus HUD if hidden or unfocused; hide cleanly when already visible."""
         if not self.isVisible():
             self.show_and_focus()
-        elif self.controller.settings.HUD_NO_ACTIVATE_ON_SHOW or self.isActiveWindow():
+        elif self._is_no_activate_mode() or self.isActiveWindow():
             self.hide_to_tray()
         else:
             self.show_and_focus()
@@ -1309,7 +1556,7 @@ class VayuHUD(QWidget):
         apply_stealth_window_styles(
             int(self.winId()),
             click_through=self._click_through,
-            no_activate=bool(self.controller.settings.HUD_NO_ACTIVATE_ON_SHOW),
+            no_activate=self._is_no_activate_mode(),
         )
         self._sync_drag_cursor()
         self._update_stealth_badge()
@@ -1500,7 +1747,8 @@ class VayuHUD(QWidget):
         self._confirm_card.show()
         self._sync_hud_height(expanded=True)
         self.show_and_focus()
-        self._confirm_ok_btn.setFocus()
+        if not self._is_no_activate_mode():
+            self._confirm_ok_btn.setFocus()
 
     def _resolve_active_confirm(self, allowed: bool) -> None:
         req_id = self._pending_confirm_id
@@ -1510,7 +1758,8 @@ class VayuHUD(QWidget):
         self._confirm_card.hide()
         self._sync_hud_height(expanded=bool(self._turns))
         self.controller.resolve_confirmation(req_id, allowed)
-        self._input.setFocus()
+        if not self._is_no_activate_mode():
+            self._input.setFocus()
 
     def _on_hide_for_capture(self) -> None:
         self._was_visible_before_capture = self.isVisible()
@@ -1525,8 +1774,13 @@ class VayuHUD(QWidget):
 
     def _on_restore_after_capture(self) -> None:
         if self._was_visible_before_capture:
-            self.show()
-            self.raise_()
+            if self._is_no_activate_mode():
+                self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+                self.show()
+                show_window_no_activate(int(self.winId()))
+            else:
+                self.show()
+                self.raise_()
         self._was_visible_before_capture = False
 
     def _on_speech_state_changed(self, speaking: bool) -> None:
@@ -1560,8 +1814,29 @@ class VayuHUD(QWidget):
         self._speed_pill.setText("Cleared")
         self._sync_hud_height(expanded=False)
 
+    @staticmethod
+    def _compact_status_pill_text(message: str, *, is_error: bool = False) -> str:
+        raw = " ".join(str(message or "").split())
+        low = raw.lower()
+        if is_error:
+            if any(k in low for k in ("microphone", "portaudio", "mme error", "wasapi", "audio input")):
+                return "Mic Error"
+            if any(k in low for k in ("context", "status code: 400", "too long", "num_ctx")):
+                return "Context Compacted"
+            if any(k in low for k in ("xml syntax", "</parameter>", "status code: 500")):
+                return "Tool Retry"
+            if any(k in low for k in ("offline", "connection refused", "unreachable")):
+                return "Ollama Offline"
+        if any(k in low for k in ("context compacted", "compacted")):
+            return "Context Compacted"
+        if len(raw) <= 24:
+            return raw or ("Error" if is_error else "Ready")
+        cut = raw[:21].rsplit(" ", 1)[0].strip()
+        return (cut or raw[:21]) + "..."
+
     def _on_status_note(self, text: str) -> None:
-        self._speed_pill.setText(text[:48])
+        self._speed_pill.setText(self._compact_status_pill_text(text, is_error=False))
+        self._set_inline_hint_prop(self._speed_pill, text)
 
     def _on_click_to_write_status(self, message: str, active: bool) -> None:
         self._click_banner_active = bool(active)
@@ -1570,8 +1845,11 @@ class VayuHUD(QWidget):
             self._click_banner.show()
             self._set_pill_style(
                 self._speed_pill,
-                (message or "Click anywhere to write...")[:48],
+                "Click to Write",
                 theme.STATUS_AMBER,
+            )
+            self._set_inline_hint_prop(
+                self._speed_pill, message or "Click anywhere to write... (Esc to cancel)"
             )
             if bool(getattr(self.controller.settings, "HUD_ANIMATION_ENABLED", True)):
                 self._rim_glow.start_ambient(theme.STATUS_AMBER)
@@ -1584,10 +1862,14 @@ class VayuHUD(QWidget):
 
     def _on_error(self, message: str) -> None:
         turn = self._current_turn()
+        if turn is None:
+            self._on_user_submitted("System Notice")
+            turn = self._current_turn()
         if turn is not None:
             turn.append_content(f"\nError: {message}")
             turn.finalize()
-        self._speed_pill.setText(f"Error: {message[:36]}")
+        self._speed_pill.setText(self._compact_status_pill_text(message, is_error=True))
+        self._set_inline_hint_prop(self._speed_pill, f"Error: {message}")
         self._sync_hud_height(expanded=True)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
@@ -1628,6 +1910,10 @@ class VayuHUD(QWidget):
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         from PySide6.QtWidgets import QApplication
 
+        if hasattr(self, "set_ghost_typing_active"):
+            self.set_ghost_typing_active(False)
+        if hasattr(self, "_topmost_timer"):
+            self._topmost_timer.stop()
         self._stop_summon_animations(restore_opacity=False)
         if hasattr(self, "_rim_glow"):
             self._rim_glow.stop()
@@ -1645,6 +1931,8 @@ class VayuHUD(QWidget):
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if self._is_drag_allowed() and event.button() == Qt.MouseButton.LeftButton:
             child = self.childAt(event.position().toPoint())
+            if child is not self._input and self._ghost_typing_active:
+                self.set_ghost_typing_active(False)
             if isinstance(child, (QLineEdit, QPushButton)):
                 super().mousePressEvent(event)
                 return
@@ -1653,6 +1941,8 @@ class VayuHUD(QWidget):
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             event.accept()
             return
+        if self._ghost_typing_active:
+            self.set_ghost_typing_active(False)
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802

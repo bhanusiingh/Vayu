@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSizePolicy,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -166,8 +167,39 @@ def markdown_prose_to_html(text: str) -> str:
     return rendered
 
 
+_LONG_TOKEN_RE = re.compile(r"\S{28,}")
+_BREAK_DELIM_RE = re.compile(r"([/\\_.\?&=\-:,]+)")
+
+
+def soft_break_long_tokens(text: str, *, chunk: int = 24) -> str:
+    """Insert invisible zero-width break points inside very long unspaced runs so Qt wraps cleanly."""
+    if not text or len(text) < 28:
+        return text
+
+    def _split_token(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        parts = _BREAK_DELIM_RE.split(tok)
+        out: list[str] = []
+        for part in parts:
+            if not part:
+                continue
+            if len(part) > chunk:
+                for i in range(0, len(part), chunk):
+                    seg = part[i : i + chunk]
+                    out.append(seg)
+                    if i + chunk < len(part):
+                        out.append("\u200b")
+            else:
+                out.append(part)
+                if _BREAK_DELIM_RE.fullmatch(part):
+                    out.append("\u200b")
+        return "".join(out).rstrip("\u200b")
+
+    return _LONG_TOKEN_RE.sub(_split_token, text)
+
+
 def _format_inline_html(raw: str) -> str:
-    escaped = html.escape(raw)
+    escaped = html.escape(soft_break_long_tokens(raw))
     escaped = re.sub(
         r"`([^`]+)`",
         rf'<code style="background-color:{theme.BG_ELEVATED}; color:{theme.ACCENT_CYAN}; '
@@ -234,6 +266,7 @@ class CodeBlockCard(QFrame):
     ) -> None:
         super().__init__(parent)
         self.setObjectName("VayuCodeCard")
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self._raw_code = code
 
         root = QVBoxLayout(self)
@@ -261,6 +294,7 @@ class CodeBlockCard(QFrame):
 
         self._editor = QTextEdit(self)
         self._editor.setObjectName("VayuCodeView")
+        self._editor.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self._editor.setReadOnly(True)
         self._editor.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
         self._editor.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)

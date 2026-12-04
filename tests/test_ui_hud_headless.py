@@ -478,6 +478,7 @@ def test_hud_phase8_hotkey_diagnostics_capture_order_and_ipc_quit(
     settings = Settings(
         MEMORY_ENABLED=False,
         MEMORY_DB_PATH=str(tmp_path / "mem.db"),
+        HOTKEY_PROFILE="legacy",
     )
     controller = VayuUIController(
         settings=settings,
@@ -665,6 +666,7 @@ def test_hud_phase86_zero_tooltips_inline_hints_and_shortcuts_drawer(
     settings = Settings(
         MEMORY_ENABLED=False,
         MEMORY_DB_PATH=str(tmp_path / "mem.db"),
+        HOTKEY_PROFILE="legacy",
     )
     controller = VayuUIController(
         settings=settings,
@@ -1346,6 +1348,128 @@ def test_hud_phase92_toolbar_cursor_toggle_and_non_overlapping_hint_row(
         assert hud.toolTip() == ""
         for w in hud.findChildren(QWidget):
             assert w.toolTip() == ""
+    finally:
+        controller.shutdown()
+        hud.close()
+
+
+def test_hud_phase94_zero_horizontal_overflow_wrapping_pills_and_compact_errors(
+    qt_app: Any,
+    tmp_path: Path,
+) -> None:
+    from PySide6.QtWidgets import QLabel, QWidget
+
+    from vayu.config import Settings
+    from vayu.ui.controller import VayuUIController
+    from vayu.ui.flow_layout import FlowLayout
+    from vayu.ui.hud import VayuHUD
+
+    settings = Settings(
+        _env_file=None,
+        MEMORY_ENABLED=False,
+        MEMORY_DB_PATH=str(tmp_path / "mem_p94.db"),
+        HUD_ANIMATION_ENABLED=False,
+    )
+    controller = VayuUIController(
+        settings=settings,
+        agent=_Phase75FakeAgent(),  # type: ignore[arg-type]
+        stt=_Phase75FakeSTT(),  # type: ignore[arg-type]
+        tts=_Phase75FakeTTS(),  # type: ignore[arg-type]
+        check_vram_fn=lambda *_a: None,  # type: ignore[return-value]
+    )
+    hud = VayuHUD(controller)
+    hud.show_and_focus()
+    qt_app.processEvents()
+
+    try:
+        # Submit a 250-char unspaced string + append 7 tool/vision pills + 250-char unspaced error
+        long_unspaced_user = "https://example.com/" + ("superlongtoken_" * 16)
+        hud._on_user_submitted(long_unspaced_user)
+        for i in range(7):
+            hud._on_tool_event(f"tool_badge_{i}", f"step_{i}", False, True)
+        long_err = "Microphone capture failed: " + ("PortAudioError_MME_error_1_" * 10)
+        hud._on_error(long_err)
+        qt_app.processEvents()
+
+        # 1. Scrollbar horizontal maximum is strictly 0 and no child exceeds viewport width
+        vp_w = hud._scroll.viewport().width()
+        assert vp_w > 0
+        assert hud._scroll.horizontalScrollBar().maximum() == 0
+        assert hud._body_content.width() <= vp_w
+        turn = hud.turns[0]
+        assert isinstance(turn._pills_layout, FlowLayout)
+        pills = [
+            w for w in turn._pills_widget.findChildren(QLabel)
+            if w.parent() is turn._pills_widget
+        ]
+        assert len(pills) == 7
+        distinct_rows = {p.geometry().y() for p in pills}
+        assert len(distinct_rows) >= 2  # wrapped onto multiple rows inside container!
+        for w in turn.findChildren(QWidget):
+            if w.isVisible() and w.parent() is turn:
+                assert w.width() <= vp_w
+
+        # 2. Footer error pill displays concise non-clipped status badge
+        assert hud._speed_pill.text() == "Mic Error"
+        assert "Microphone" in str(hud._speed_pill.property("vayu_hint") or "")
+    finally:
+        controller.shutdown()
+        hud.close()
+
+
+def test_hud_phase95_ghost_buttons_shortcuts_and_topmost_lifecycle(
+    qt_app: Any,
+    tmp_path: Path,
+) -> None:
+    from PySide6.QtWidgets import QLabel
+
+    from vayu.config import Settings
+    from vayu.ui.controller import VayuUIController
+    from vayu.ui.hud import VayuHUD
+
+    settings = Settings(
+        MEMORY_ENABLED=False,
+        MEMORY_DB_PATH=str(tmp_path / "mem.db"),
+        HUD_ANIMATION_ENABLED=False,
+    )
+    submitted: list[tuple[str, Any]] = []
+    controller = VayuUIController(
+        settings=settings,
+        agent=_Phase75FakeAgent(),  # type: ignore[arg-type]
+        stt=_Phase75FakeSTT(),  # type: ignore[arg-type]
+        tts=_Phase75FakeTTS(),  # type: ignore[arg-type]
+        check_vram_fn=lambda *_a: None,  # type: ignore[return-value]
+    )
+    controller.submit_prompt_async = lambda text, **kw: submitted.append((text, kw.get("vision_mode")))  # type: ignore[method-assign]
+    hud = VayuHUD(controller)
+    try:
+        assert hud.is_no_activate_mode is True
+        assert settings.HOTKEY_PROFILE == "single_key"
+        assert hud._topmost_timer.interval() == 180
+
+        hud.show_and_focus()
+        qt_app.processEvents()
+        assert hud._topmost_timer.isActive() is True
+
+        # Top toolbar Quick Answer (F9) and Quick Click (F10) icon buttons work with zero tooltips
+        assert hud._quick_vision_btn.toolTip() == ""
+        assert hud._quick_click_btn.toolTip() == ""
+        hud._quick_vision_btn.click()
+        hud._quick_click_btn.click()
+        assert len(submitted) == 2
+        assert submitted[0][1] == "screen"
+        assert "click_target_id" in submitted[1][0]
+
+        # Embedded shortcuts card displays single-key bindings dynamically
+        hud.toggle_shortcuts()
+        qt_app.processEvents()
+        drawer_text = "\n".join(lbl.text() for lbl in hud._shortcuts_card.findChildren(QLabel))
+        for expected in ("F8", "F9", "F10", "F7", "F6", "Pause", "ScrollLock"):
+            assert expected in drawer_text
+
+        hud.hide_to_tray()
+        qt_app.processEvents()
+        assert hud._topmost_timer.isActive() is False
     finally:
         controller.shutdown()
         hud.close()

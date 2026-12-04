@@ -340,6 +340,9 @@ def _activate_target_hwnd(
     h = wintypes.HWND(int(target_hwnd))
     if hasattr(u32, "IsWindow") and not u32.IsWindow(h):
         return False
+    fg_cur = int(u32.GetForegroundWindow() or 0) if hasattr(u32, "GetForegroundWindow") else 0
+    if fg_cur and fg_cur == int(target_hwnd):
+        return True
 
     try:
         if hasattr(u32, "AllowSetForegroundWindow"):

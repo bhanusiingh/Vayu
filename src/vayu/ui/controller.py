@@ -318,6 +318,22 @@ class VayuUIController(QObject):
         )
         self.submit_prompt_async(prompt, vision_mode=mode, speak=self.speak_replies)
 
+    def quick_vision_answer_async(self) -> None:
+        """1-press Ghost action (F9): capture screen and answer read-only with zero clicking or focus loss."""
+        self.submit_prompt_async(
+            "Read what is on my screen and tell me the correct answer concisely. Do not click or open anything.",
+            vision_mode="screen",
+            speak=self.speak_replies,
+        )
+
+    def quick_vision_click_async(self) -> None:
+        """1-press Ghost action (F10): capture screen and click best target via click_target_id."""
+        self.submit_prompt_async(
+            "Look at my screen and select the correct answer option using click_target_id.",
+            vision_mode="screen",
+            speak=self.speak_replies,
+        )
+
     def start_ptt_async(self) -> None:
         """Record one spoken Push-to-Talk command off the UI thread and run the agent."""
 

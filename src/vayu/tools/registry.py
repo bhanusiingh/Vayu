@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from vayu.core.types import ToolExecutionResult, ToolSpec
@@ -74,9 +74,12 @@ class ToolRegistry:
         spec = self._specs.get(name)
         return bool(spec and spec.requires_confirmation)
 
-    def to_ollama_tools(self) -> list[dict[str, Any]]:
-        """Serialize registered tools for `ollama.Client.chat(tools=...)`."""
-        return [spec.to_ollama_tool() for spec in self._specs.values()]
+    def to_ollama_tools(self, names: Iterable[str] | None = None) -> list[dict[str, Any]]:
+        """Serialize all registered tools (or a scoped subset by name) for Ollama chat calls."""
+        if names is None:
+            return [spec.to_ollama_tool() for spec in self._specs.values()]
+        allowed = [self._specs[n].to_ollama_tool() for n in names if n in self._specs]
+        return allowed
 
     def execute(
         self,

@@ -13,7 +13,13 @@ from typing import Any
 import numpy as np
 import sounddevice as sd
 
-from vayu.voice.audio import FRAME_SAMPLES, SAMPLE_RATE, compute_normalized_rms
+from vayu.voice.audio import (
+    FRAME_SAMPLES,
+    SAMPLE_RATE,
+    compute_normalized_rms,
+    open_resilient_input_stream,
+    resample_pcm_to_16k_mono_float32,
+)
 from vayu.voice.stt import FasterWhisperSTT
 from vayu.voice.tts import PiperTTS
 
@@ -203,15 +209,24 @@ class SpokenInterruptMonitor:
                     time.sleep(0.03)
                     continue
 
+                actual_rate = SAMPLE_RATE
+                actual_block = FRAME_SAMPLES
                 if stream is None:
                     try:
-                        stream = self._stream_factory(
-                            samplerate=SAMPLE_RATE,
-                            channels=1,
-                            dtype="int16",
-                            blocksize=FRAME_SAMPLES,
-                        )
-                        stream.start()
+                        if self._stream_factory is sd.InputStream:
+                            stream, actual_rate, _ch, actual_block, _ha = open_resilient_input_stream(
+                                target_rate=SAMPLE_RATE,
+                                blocksize_target=FRAME_SAMPLES,
+                                dtype="int16",
+                            )
+                        else:
+                            stream = self._stream_factory(
+                                samplerate=SAMPLE_RATE,
+                                channels=1,
+                                dtype="int16",
+                                blocksize=FRAME_SAMPLES,
+                            )
+                            stream.start()
                     except Exception as exc:
                         # Gracefully fall back to Esc/Space when Windows driver disallows full-duplex
                         _LOGGER.debug("Spoken interrupt mic unavailable during playback: %s", exc)
@@ -223,8 +238,12 @@ class SpokenInterruptMonitor:
                         and not self.speech_cancelled.is_set()
                         and self.tts.is_speaking
                     ):
-                        data, _overflow = stream.read(FRAME_SAMPLES)
-                        yield np.asarray(data[:, 0], dtype=np.int16).copy()
+                        data, _overflow = stream.read(actual_block)
+                        if actual_rate == SAMPLE_RATE and np.asarray(data).ndim == 2 and np.asarray(data).shape[1] == 1:
+                            yield np.asarray(data[:, 0], dtype=np.int16).copy()
+                        else:
+                            mono_f32 = resample_pcm_to_16k_mono_float32(np.asarray(data), actual_rate, SAMPLE_RATE)
+                            yield np.clip(np.rint(mono_f32 * 32768.0), -32768, 32767).astype(np.int16)
 
                 if self.check_frames(_live_stream_frames()) is not None:
                     return

@@ -36,7 +36,7 @@ from vayu.tools.cursor_control import (
     mouse_action,
     set_cursor_mode,
 )
-from vayu.tools.screen_grounding import click_screen_text, click_ui_element
+from vayu.tools.screen_grounding import click_screen_text, click_target_id, click_ui_element
 from vayu.tools.system import (
     get_current_time,
     get_system_info,
@@ -915,6 +915,38 @@ def build_default_registry(
             "required": ["name"],
         },
         handler=click_ui_element,
+    )
+
+    registry.register(
+        name="click_target_id",
+        description=(
+            "Click a pre-scanned numbered screen target [id] shown in the visual context list, "
+            "and optionally type text into search/input bars and press Enter in one fast call."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "target_id": {
+                    "type": "integer",
+                    "description": "Numeric [id] from the pre-scanned screen target list.",
+                },
+                "button": {
+                    "type": "string",
+                    "enum": ["left", "right", "middle"],
+                    "description": "Mouse button (default: 'left').",
+                },
+                "text_to_type": {
+                    "type": "string",
+                    "description": "Optional text to paste after clicking an input/search bar.",
+                },
+                "press_enter": {
+                    "type": "boolean",
+                    "description": "True to press Enter immediately after typing/clicking.",
+                },
+            },
+            "required": ["target_id"],
+        },
+        handler=click_target_id,
     )
 
     return registry

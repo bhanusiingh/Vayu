@@ -90,7 +90,10 @@ def start_ipc_server(
                 quit_callback()
                 return
             hud.capture_external_foreground()
-            hud.show_and_focus()
+            if hud.is_no_activate_mode:
+                hud.show_passive()
+            else:
+                hud.show_and_focus()
             if cmd == "PTT":
                 controller.start_ptt_async()
         client.close()
@@ -119,36 +122,103 @@ def register_hud_hotkeys(
     controller: VayuUIController,
     quit_callback: Callable[[], None],
 ) -> None:
-    """Register all Phase 7 & Phase 7.5 global Windows hotkeys with diagnostics."""
+    """Register global Windows hotkeys for the active profile (`single_key` or `legacy`)."""
     cfg = controller.settings
-    hotkeys.register(
-        cfg.HUD_HOTKEY,
-        lambda: (hud.capture_external_foreground(), hud.toggle_visibility()),
-        label="Show / Hide HUD",
-    )
-    hotkeys.register(
-        cfg.HUD_PTT_HOTKEY,
-        lambda: (
-            hud.capture_external_foreground(),
-            hud.show_and_focus(),
-            controller.start_ptt_async(),
-        ),
-        label="Push-to-Talk",
-    )
-    hotkeys.register(
-        cfg.HUD_VISION_HOTKEY,
-        lambda: (
-            hud.capture_external_foreground(),
-            hud.show_passive(),
-            controller.capture_screen_async(hd=False),
-        ),
-        label="Passive Vision",
-    )
-    hotkeys.register(cfg.HUD_CLICK_THROUGH_HOTKEY, hud.toggle_click_through, label="Pass-Through")
-    hotkeys.register(cfg.HUD_PANIC_HOTKEY, hud.panic_hide, label="Panic Hide")
-    hotkeys.register(cfg.HUD_OPACITY_UP_HOTKEY, lambda: hud.step_opacity(0.1), label="Opacity +")
-    hotkeys.register(cfg.HUD_OPACITY_DOWN_HOTKEY, lambda: hud.step_opacity(-0.1), label="Opacity -")
-    hotkeys.register(cfg.HUD_QUIT_HOTKEY, quit_callback, label="Quit Vayu")
+    profile = str(getattr(cfg, "HOTKEY_PROFILE", "single_key")).strip().lower()
+
+    hotkeys.set_ghost_typing_check(lambda: bool(hud.is_ghost_typing_active))
+    try:
+        hotkeys.ghost_key_event.connect(
+            hud.handle_ghost_hook_key, Qt.ConnectionType.UniqueConnection
+        )
+    except RuntimeError:
+        pass
+
+    if profile == "legacy":
+        hotkeys.register(
+            cfg.HUD_HOTKEY,
+            lambda: (hud.capture_external_foreground(), hud.toggle_visibility()),
+            label="Show / Hide HUD",
+        )
+        hotkeys.register(
+            cfg.HUD_PTT_HOTKEY,
+            lambda: (
+                hud.capture_external_foreground(),
+                hud.show_and_focus(),
+                controller.start_ptt_async(),
+            ),
+            label="Push-to-Talk",
+        )
+        hotkeys.register(
+            cfg.HUD_VISION_HOTKEY,
+            lambda: (
+                hud.capture_external_foreground(),
+                hud.show_passive(),
+                controller.capture_screen_async(hd=False),
+            ),
+            label="Passive Vision",
+        )
+        hotkeys.register(cfg.HUD_CLICK_THROUGH_HOTKEY, hud.toggle_click_through, label="Pass-Through")
+        hotkeys.register(cfg.HUD_PANIC_HOTKEY, hud.panic_hide, label="Panic Hide")
+        hotkeys.register(cfg.HUD_OPACITY_UP_HOTKEY, lambda: hud.step_opacity(0.1), label="Opacity +")
+        hotkeys.register(cfg.HUD_OPACITY_DOWN_HOTKEY, lambda: hud.step_opacity(-0.1), label="Opacity -")
+        hotkeys.register(cfg.HUD_QUIT_HOTKEY, quit_callback, label="Quit Vayu")
+    else:
+        hotkeys.enable_ll_hook(True)
+        hotkeys.register(
+            cfg.HOTKEY_TOGGLE_HUD,
+            lambda: (hud.capture_external_foreground(), hud.toggle_visibility()),
+            label="Show / Hide HUD",
+            allow_unmodified=True,
+        )
+        hotkeys.register(
+            cfg.HOTKEY_QUICK_VISION,
+            lambda: (
+                hud.capture_external_foreground(),
+                hud.show_passive(),
+                controller.quick_vision_answer_async(),
+            ),
+            label="Quick Vision Answer",
+            allow_unmodified=True,
+        )
+        hotkeys.register(
+            cfg.HOTKEY_QUICK_CLICK,
+            lambda: (
+                hud.capture_external_foreground(),
+                hud.show_passive(),
+                controller.quick_vision_click_async(),
+            ),
+            label="Quick Vision Click",
+            allow_unmodified=True,
+        )
+        hotkeys.register(
+            cfg.HOTKEY_PTT,
+            lambda: (
+                hud.capture_external_foreground(),
+                hud.show_passive(),
+                controller.start_ptt_async(),
+            ),
+            label="Push-to-Talk",
+            allow_unmodified=True,
+        )
+        hotkeys.register(
+            cfg.HOTKEY_PASS_THROUGH,
+            hud.toggle_click_through,
+            label="Pass-Through",
+            allow_unmodified=True,
+        )
+        hotkeys.register(
+            cfg.HOTKEY_PANIC_HIDE,
+            hud.panic_hide,
+            label="Panic Hide",
+            allow_unmodified=True,
+        )
+        hotkeys.register(
+            cfg.HOTKEY_QUIT,
+            quit_callback,
+            label="Quit Vayu",
+            allow_unmodified=True,
+        )
     hud.set_hotkey_diagnostics(registered=hotkeys.registered, failed=hotkeys.failed)
 
 
@@ -189,7 +259,8 @@ def run_hud_app(
     controller = VayuUIController(settings=cfg)
     hud = VayuHUD(controller)
     tray = create_tray_icon(hud, controller, cfg)
-    hotkeys = GlobalHotkeyManager(app)
+    use_ll = str(getattr(cfg, "HOTKEY_PROFILE", "single_key")).strip().lower() != "legacy"
+    hotkeys = GlobalHotkeyManager(app, use_ll_hook=use_ll)
 
     cleaned_up = False
     ipc_server: QLocalServer | None = None
@@ -228,7 +299,7 @@ def run_hud_app(
     minimized = bool(cfg.HUD_START_MINIMIZED) if start_minimized is None else bool(start_minimized)
     if minimized:
         hud.hide_to_tray()
-    elif cfg.HUD_NO_ACTIVATE_ON_SHOW:
+    elif hud.is_no_activate_mode:
         hud.show_passive()
     else:
         hud.show_and_focus()

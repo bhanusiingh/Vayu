@@ -299,3 +299,78 @@ def test_message_to_ollama_dict_omits_optional_empty_fields() -> None:
 
     vision_msg = Message(role="user", content="look", images=["abc123"])
     assert vision_msg.to_ollama_dict() == {"role": "user", "content": "look", "images": ["abc123"]}
+
+
+def test_brain_context_guard_strips_old_images_truncates_tools_trims_budget_and_retries_400() -> None:
+    import ollama
+
+    from vayu.core.brain import _trim_messages_to_context_budget, sanitize_tool_name
+
+    # 1. Tool output capped to <= 1800 chars & old images stripped except latest user turn
+    brain = VayuBrain(settings=_make_settings(NUM_CTX=16384), client=MagicMock())
+    brain.history.append(Message(role="user", content="", images=["OLD_B64_IMG_1"]))
+    brain.history.append(
+        Message(
+            role="assistant",
+            content="",
+            tool_calls=[{"function": {"name": "read_file", "arguments": {"path": "x"}}}],
+        )
+    )
+    brain.add_message(Message(role="tool", tool_name="read_file", content="X" * 3500))
+    assert len(brain.history[-1].content) <= 1800
+    assert brain.history[-1].content.endswith("... [truncated]")
+    brain.history.append(Message(role="assistant", content="Checked old file."))
+
+    # Add two more turns with another stale screenshot
+    for idx in range(2):
+        brain.history.append(Message(role="user", content=f"turn {idx}", images=[f"IMG_{idx}"]))
+        brain.history.append(Message(role="assistant", content=f"reply {idx}"))
+
+    _um, kwargs = brain._prepare_chat_call(
+        user_text="latest visual prompt",
+        images=["CURRENT_B64_IMG"],
+        tools=None,
+        think=False,
+    )
+    sent_msgs = kwargs["messages"]
+    # Turn 0's intermediate tool trace (>2 turns old) dropped, all old images stripped
+    assert not any(m.get("role") == "tool" for m in sent_msgs)
+    image_msgs = [m for m in sent_msgs if m.get("images")]
+    assert len(image_msgs) == 1 and image_msgs[0]["content"] == "latest visual prompt"
+    assert any(m.get("content") == "[Previous screenshot omitted]" for m in sent_msgs)
+
+    # 2. Sliding token-budget trimmer drops oldest turns cleanly under 75% of 16384
+    bloated_msgs = [{"role": "system", "content": "Sys"}]
+    for i in range(15):
+        bloated_msgs.append({"role": "user", "content": f"old_{i}_" + ("A" * 4500)})
+        bloated_msgs.append({"role": "assistant", "content": f"ans_{i}_" + ("B" * 4500)})
+    bloated_msgs.append({"role": "user", "content": "keep me", "images": ["ACTIVE_IMG"]})
+    trimmed = _trim_messages_to_context_budget(bloated_msgs, num_ctx=16384, tools=None, budget_ratio=0.75)
+    assert trimmed[0]["role"] == "system"
+    assert trimmed[-1]["content"] == "keep me" and trimmed[-1]["images"] == ["ACTIVE_IMG"]
+    assert len(trimmed) < len(bloated_msgs)
+
+    # 3. HTTP 400 context overflow error compacts to [system, latest_user] and retries ONCE cleanly
+    mock_client = MagicMock()
+    mock_client.chat.side_effect = [
+        ollama.ResponseError("prompt exceeds context length num_ctx", status_code=400),
+        iter(
+            [
+                {"message": {"role": "assistant", "content": "Compacted recovery OK."}, "done": False},
+                {"message": {"role": "assistant", "content": ""}, "done": True, "eval_count": 4, "eval_duration": 40_000_000},
+            ]
+        ),
+    ]
+    rec_brain = VayuBrain(settings=_make_settings(), client=mock_client)
+    rec_brain.history.extend([Message(role="user", content="prior"), Message(role="assistant", content="prior ans")])
+    events = list(rec_brain.chat_stream("current question", images=["IMG_NOW"]))
+    assert mock_client.chat.call_count == 2
+    retry_msgs = mock_client.chat.call_args_list[1].kwargs["messages"]
+    assert [m["role"] for m in retry_msgs] == ["system", "user"]
+    assert retry_msgs[1]["content"] == "current question"
+    assert retry_msgs[1]["images"] == ["IMG_NOW"]
+    assert any(e.type == "content" and "Compacted recovery OK." in e.text for e in events)
+
+    # 4. Sanitize malformed tool names
+    assert sanitize_tool_name("click_target_id()\n</parameter>") == "click_target_id"
+    assert sanitize_tool_name(" click_screen_text () ") == "click_screen_text"

@@ -85,14 +85,26 @@ _CLICK_GRID_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:click|clck|tap|press|slect|mcq|quiz|answr|corre\s+answer|cross\s+icon|close\s+button|"
+        r"\b(?:click|clck|tap|press|slect|corre\s+answer|cross\s+icon|close\s+button|"
         r"close\s+icon|not\s+clicked|click\s+again|submit\s+button|check\s*box|radio\s+button)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:solve|answer)\b.*\b(?:screen|creen|scren|quiz|mcq|question)\b",
+        r"\b(?:solve|answer)\b.*\b(?:quiz|mcq)\b|\b(?:solve)\b.*\b(?:screen|creen|scren|question)\b",
         re.IGNORECASE,
     ),
+)
+
+_SCREEN_ACTION_CLICK_VERB_RE = re.compile(
+    r"\b(?:click|clck|tap|press|select|slect|choose|pick|type|search|solve|"
+    r"click\s+again|not\s+clicked|cross\s+icon|close\s+button|close\s+icon|"
+    r"submit\s+button|check\s*box|radio\s+button)\b",
+    re.IGNORECASE,
+)
+
+_READONLY_VISION_ASK_RE = re.compile(
+    r"\b(?:tell\s+me|what(?:'s|\s+is)|which\s+(?:one|option|is)|explain|read|describe)\b",
+    re.IGNORECASE,
 )
 
 
@@ -100,13 +112,15 @@ class VisionRouter:
     """Lightweight deterministic detector for screen, active-window, webcam, and click-grid intents."""
 
     def needs_click_grid(self, user_text: str) -> bool:
-        """Return True when the prompt aims to click/tap an on-screen visual target."""
+        """Return True when the prompt aims to click/tap/select an on-screen visual target."""
         cleaned = " ".join(user_text.strip().split())
         if not cleaned:
             return False
         for neg in _NEGATIVE_PATTERNS:
             if neg.search(cleaned):
                 return False
+        if _READONLY_VISION_ASK_RE.search(cleaned) and not _SCREEN_ACTION_CLICK_VERB_RE.search(cleaned):
+            return False
         return any(pat.search(cleaned) for pat in _CLICK_GRID_PATTERNS)
 
     def detect(self, user_text: str) -> VisionSource | None:
