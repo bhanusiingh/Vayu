@@ -106,6 +106,10 @@ _READONLY_VISION_ASK_RE = re.compile(
     r"\b(?:tell\s+me|what(?:'s|\s+is)|which\s+(?:one|option|is)|explain|read|describe)\b",
     re.IGNORECASE,
 )
+_NEGATED_ACTION_CLAUSE_RE = re.compile(
+    r"\b(?:do\s+not|don't|never|without)\s+(?:click|open|select|type|press|touch)\b[^.,;!?]*",
+    re.IGNORECASE,
+)
 
 
 class VisionRouter:
@@ -114,6 +118,10 @@ class VisionRouter:
     def needs_click_grid(self, user_text: str) -> bool:
         """Return True when the prompt aims to click/tap/select an on-screen visual target."""
         cleaned = " ".join(user_text.strip().split())
+        if not cleaned:
+            return False
+        cleaned = _NEGATED_ACTION_CLAUSE_RE.sub(" ", cleaned)
+        cleaned = " ".join(cleaned.split())
         if not cleaned:
             return False
         for neg in _NEGATIVE_PATTERNS:

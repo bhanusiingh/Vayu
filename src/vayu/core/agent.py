@@ -57,11 +57,18 @@ _VISION_READONLY_CUE_RE = re.compile(
 _TOOL_FREE_VISION_FALLBACK_NUDGE = (
     "Tool call XML failed twice. Answer concisely using ONLY the attached image without calling tools."
 )
+_NEGATED_ACTION_CLAUSE_RE = re.compile(
+    r"\b(?:do\s+not|don't|never|without)\s+(?:click|open|select|type|press|touch)\b[^.,;!?]*",
+    re.IGNORECASE,
+)
 
 
 def _classify_vision_scope(user_text: str) -> Literal["readonly", "screen_action", "full_tools"]:
     """Determine tool scoping on vision turns: `'readonly'`, `'screen_action'`, or `'full_tools'`."""
-    text = (user_text or "").strip()
+    raw = (user_text or "").strip()
+    if not raw:
+        return "readonly"
+    text = " ".join(_NEGATED_ACTION_CLAUSE_RE.sub(" ", raw).split())
     if not text:
         return "readonly"
     has_os = bool(_VISION_OS_ACTION_RE.search(text))
@@ -250,6 +257,8 @@ class VayuAgent:
         think: bool | None = None,
         confirm_callback: ConfirmCallback | None = None,
         voice_mode: bool = False,
+        vision_scope_override: Literal["read_only", "readonly", "screen_action", "full_tools"] | None = None,
+        fresh_vision_turn: bool = False,
     ) -> Iterator[AgentEvent]:
         """Run a full user turn through Vision capture, Fast-Path, or the multi-step LLM loop."""
         turn_start = time.perf_counter()
@@ -283,10 +292,10 @@ class VayuAgent:
                 if use_click_grid:
                     visual_note += (
                         "\nCoordinate grid overlay is normalized 0-1000 (x=0 left to 1000 right, "
-                        "y=0 top to 1000 bottom). Call click_screen_text(text=...) FIRST with a "
-                        "short 2-5 word phrase from the target option/button, or click_ui_element(name=..., window_title=...) "
-                        "for window controls like Close/Minimize. Only use mouse_action(x, y, coord_space='norm1000') "
-                        "for unlabeled graphics. NEVER call read_selected_text or take_screenshot to inspect this image."
+                        "y=0 top to 1000 bottom). Call click_target_id(target_id=N) FIRST when a "
+                        "numbered target matches, or click_screen_text(text=...) / click_ui_element(name=..., window_title=...). "
+                        "Only use mouse_action(x, y, coord_space='norm1000') for unlabeled graphics. "
+                        "NEVER call read_active_textbox, read_selected_text, or take_screenshot to inspect this image."
                     )
                 yield AgentEvent(
                     type="vision_capture",
@@ -337,14 +346,34 @@ class VayuAgent:
                 return
 
         # Pure visual Q&A passes empty tools (`[]`); screen actions pass 5 scoped tools + target map
-        vision_scope = _classify_vision_scope(user_text) if images else "full_tools"
+        if images:
+            if vision_scope_override is not None:
+                norm_ov = vision_scope_override.strip().lower()
+                vision_scope: Literal["readonly", "screen_action", "full_tools"] = (
+                    "readonly" if norm_ov in ("read_only", "readonly") else (
+                        "screen_action" if norm_ov == "screen_action" else "full_tools"
+                    )
+                )
+            else:
+                vision_scope = _classify_vision_scope(user_text)
+        else:
+            vision_scope = "full_tools"
+
         targets_context: str | None = None
         if images and vision_scope == "readonly":
             ollama_tools: list[dict[str, Any]] | None = []
         elif images and vision_scope == "screen_action":
+            include_chrome = any(
+                k in user_text.lower()
+                for k in ("tab", "url", "address", "bookmark", "close", "minimize", "maximize", "window")
+            )
             scanned: list[dict[str, Any]] = []
             try:
-                scanned = self._scan_targets_fn(40)
+                scan_params = inspect.signature(self._scan_targets_fn).parameters
+                if "include_chrome" in scan_params:
+                    scanned = self._scan_targets_fn(55, include_chrome=include_chrome)
+                else:
+                    scanned = self._scan_targets_fn(55)
             except Exception:
                 scanned = []
             targets_note = format_screen_targets_note(scanned)
@@ -354,6 +383,14 @@ class VayuAgent:
             ollama_tools = scoped if scoped else (self.registry.to_ollama_tools() or None)
         else:
             ollama_tools = self.registry.to_ollama_tools() or None
+
+        # Never expose read_active_textbox (Ctrl+A / Ctrl+C) when a visual screenshot is attached
+        if images and ollama_tools:
+            ollama_tools = [
+                t
+                for t in ollama_tools
+                if str((t.get("function") or {}).get("name") or "") != "read_active_textbox"
+            ]
 
         extra_system_context = self._build_turn_system_context(
             user_text,
@@ -400,6 +437,7 @@ class VayuAgent:
                         "images": images,
                         "tools": ollama_tools,
                         "think": think,
+                        "fresh_turn": fresh_vision_turn,
                     }
                     if visual_note is not None:
                         chat_kwargs["visual_note"] = visual_note
@@ -410,6 +448,7 @@ class VayuAgent:
                     cont_kwargs: dict[str, Any] = {
                         "tools": ollama_tools,
                         "think": think,
+                        "fresh_turn": fresh_vision_turn,
                     }
                     if ctx is not None:
                         cont_kwargs["extra_system_context"] = ctx

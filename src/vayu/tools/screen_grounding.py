@@ -1107,6 +1107,78 @@ _INTERACTIVE_UIA_TYPES = frozenset(
         "ListItem",
     }
 )
+_ACTION_BUTTON_WORDS_RE = re.compile(
+    r"^(?:next|submit|back|continue|check|confirm|save|finish|previous|skip|ok|apply)$",
+    re.IGNORECASE,
+)
+_MCQ_LINE_START_RE = re.compile(
+    r"^\s*(?:[A-Da-d]\s*[.):\-]\s+|[A-D]\s+\S|Option\s+[A-Da-d]\b)",
+)
+
+
+def _get_monitor_vertical_bounds(monitor: int = 1) -> tuple[int, int]:
+    """Return `(mon_top, mon_height)` in physical pixels (falls back cleanly to `0, 1080`)."""
+    try:
+        with _create_mss() as sct:
+            mons = getattr(sct, "monitors", None) or []
+            idx = monitor if 0 <= monitor < len(mons) else (1 if len(mons) > 1 else 0)
+            mon = mons[idx]
+            return int(mon.get("top", 0)), max(1, int(mon.get("height", 1080)))
+    except Exception:
+        return 0, 1080
+
+
+def _merge_wrapped_ocr_lines(ocr_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Group multi-line wrapped MCQ options (`A./B./C./D.`) cleanly into single clickable targets."""
+    sorted_items = sorted(
+        [dict(item) for item in ocr_items if isinstance(item, dict) and str(item.get("text") or "").strip()],
+        key=lambda m: (int(m.get("y", 0)), int(m.get("x", 0))),
+    )
+    merged: list[dict[str, Any]] = []
+    for item in sorted_items:
+        txt = " ".join(str(item.get("text") or "").split())
+        x = int(item.get("x", 0))
+        y = int(item.get("y", 0))
+        w = max(1, int(item.get("w", 24)))
+        h = max(1, int(item.get("h", 16)))
+        cx = int(item.get("cx") or (x + w // 2))
+        cy = int(item.get("cy") or (y + h // 2))
+
+        if merged:
+            prev = merged[-1]
+            prev_txt = str(prev["text"])
+            dy = y - int(prev["_last_y"])
+            dx = abs(x - int(prev["x"]))
+            is_new_option = bool(_MCQ_LINE_START_RE.match(txt))
+            is_action_btn = bool(_ACTION_BUTTON_WORDS_RE.match(txt))
+            prev_is_option = bool(_MCQ_LINE_START_RE.match(prev_txt))
+            max_gap = max(30, int(int(prev["_last_h"]) * 2.0))
+            if (
+                prev_is_option
+                and not is_new_option
+                and not is_action_btn
+                and 0 <= dy <= max_gap
+                and dx <= 80
+            ):
+                prev["text"] = f"{prev_txt} {txt}".strip()
+                prev["_last_y"] = y
+                prev["_last_h"] = h
+                continue
+
+        merged.append(
+            {
+                "text": txt,
+                "x": x,
+                "y": y,
+                "w": w,
+                "h": h,
+                "cx": cx,
+                "cy": cy,
+                "_last_y": y,
+                "_last_h": h,
+            }
+        )
+    return merged
 
 
 def get_last_screen_targets() -> list[dict[str, Any]]:
@@ -1116,15 +1188,25 @@ def get_last_screen_targets() -> list[dict[str, Any]]:
 
 
 def scan_screen_targets(
-    max_targets: int = 40,
+    max_targets: int = 55,
     *,
     monitor: int = 1,
+    include_chrome: bool = False,
+    mon_bounds: tuple[int, int] | None = None,
     ocr_list_fn: Callable[[], list[dict[str, Any]]] | None = None,
     uia_list_fn: Callable[[], list[dict[str, Any]]] | None = None,
     own_rects_fn: Callable[[], list[tuple[int, int, int, int]]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Scan dark-mode OCR lines + interactive UIA controls into deduplicated targets `[1..N]`."""
+    """Scan content-first OCR lines + interactive UIA controls into deduplicated targets `[1..N]`."""
     own_rects = (own_rects_fn or _get_own_window_rects)()
+    mon_top, mon_h = mon_bounds if mon_bounds is not None else _get_monitor_vertical_bounds(monitor)
+    top_cutoff = mon_top + int(mon_h * 0.14)
+    bottom_cutoff = mon_top + int(mon_h * 0.94)
+
+    def _in_chrome_or_taskbar(cy_val: int) -> bool:
+        if include_chrome:
+            return False
+        return cy_val < top_cutoff or cy_val > bottom_cutoff
 
     try:
         ocr_items = list((ocr_list_fn or (lambda: find_text_on_screen("", monitor=monitor)))())
@@ -1140,7 +1222,41 @@ def scan_screen_targets(
     except Exception:
         raw_uia = []
 
+    # Filter OCR first, then merge wrapped MCQ option lines before UIA so content options win IDs
+    filtered_ocr: list[dict[str, Any]] = []
+    for item in ocr_items:
+        if not isinstance(item, dict):
+            continue
+        cx = int(item.get("cx") or (int(item.get("x", 0)) + max(1, int(item.get("w", 1))) // 2))
+        cy = int(item.get("cy") or (int(item.get("y", 0)) + max(1, int(item.get("h", 1))) // 2))
+        if _point_in_rects(cx, cy, own_rects) or _in_chrome_or_taskbar(cy):
+            continue
+        filtered_ocr.append(item)
+
+    merged_ocr = _merge_wrapped_ocr_lines(filtered_ocr)
     candidates: list[dict[str, Any]] = []
+
+    for item in merged_ocr:
+        label = str(item["text"]).strip()
+        if not label:
+            continue
+        is_opt = bool(_MCQ_LINE_START_RE.match(label))
+        is_act = bool(_ACTION_BUTTON_WORDS_RE.match(label))
+        priority = 0 if (is_opt or is_act) else 2
+        candidates.append(
+            {
+                "label": label[:80],
+                "kind": "option" if is_opt else ("button" if is_act else "text"),
+                "source": "ocr",
+                "x": int(item["x"]),
+                "y": int(item["y"]),
+                "w": int(item["w"]),
+                "h": int(item["h"]),
+                "cx": int(item["cx"]),
+                "cy": int(item["cy"]),
+                "_prio": priority,
+            }
+        )
 
     for item in raw_uia:
         if not isinstance(item, dict):
@@ -1153,12 +1269,12 @@ def scan_screen_targets(
             continue
         cx = int(item.get("cx") or (int(item.get("x", 0)) + max(1, int(item.get("w", 1))) // 2))
         cy = int(item.get("cy") or (int(item.get("y", 0)) + max(1, int(item.get("h", 1))) // 2))
-        if _point_in_rects(cx, cy, own_rects):
+        if _point_in_rects(cx, cy, own_rects) or _in_chrome_or_taskbar(cy):
             continue
         role = "input" if ctype_raw in ("Edit", "ComboBox") else "button"
         candidates.append(
             {
-                "label": label[:48],
+                "label": label[:80],
                 "kind": role,
                 "source": "uia",
                 "x": int(item.get("x", cx)),
@@ -1167,44 +1283,25 @@ def scan_screen_targets(
                 "h": int(item.get("h", 20)),
                 "cx": cx,
                 "cy": cy,
+                "_prio": 1 if role == "input" else 3,
             }
         )
 
-    for item in ocr_items:
-        if not isinstance(item, dict):
-            continue
-        label = " ".join(str(item.get("text") or "").split())
-        if not label:
-            continue
-        cx = int(item.get("cx") or (int(item.get("x", 0)) + max(1, int(item.get("w", 1))) // 2))
-        cy = int(item.get("cy") or (int(item.get("y", 0)) + max(1, int(item.get("h", 1))) // 2))
-        if _point_in_rects(cx, cy, own_rects):
-            continue
-        candidates.append(
-            {
-                "label": label[:48],
-                "kind": "text",
-                "source": "ocr",
-                "x": int(item.get("x", cx)),
-                "y": int(item.get("y", cy)),
-                "w": int(item.get("w", 24)),
-                "h": int(item.get("h", 16)),
-                "cx": cx,
-                "cy": cy,
-            }
-        )
-
+    # Deduplicate prioritizing content OCR options & buttons ahead of UIA containers
+    candidates.sort(key=lambda t: (int(t["_prio"]), int(t["cy"]), int(t["cx"])))
     deduped: list[dict[str, Any]] = []
     for cand in candidates:
         cx, cy = int(cand["cx"]), int(cand["cy"])
         if any(math.hypot(cx - int(k["cx"]), cy - int(k["cy"])) <= 28.0 for k in deduped):
             continue
-        deduped.append(cand)
+        clean_cand = {k: v for k, v in cand.items() if k != "_prio"}
+        deduped.append(clean_cand)
 
-    deduped.sort(key=lambda t: (int(t["cy"]), int(t["cx"])))
     limit = max(1, int(max_targets))
+    selected = deduped[:limit]
+    selected.sort(key=lambda t: (int(t["cy"]), int(t["cx"])))
     numbered: list[dict[str, Any]] = []
-    for idx, item in enumerate(deduped[:limit], start=1):
+    for idx, item in enumerate(selected, start=1):
         numbered.append({"id": idx, **item})
 
     with _SCREEN_TARGETS_LOCK:
@@ -1212,7 +1309,7 @@ def scan_screen_targets(
     return [dict(item) for item in numbered]
 
 
-def format_screen_targets_note(targets: list[dict[str, Any]], *, max_chars: int = 1400) -> str:
+def format_screen_targets_note(targets: list[dict[str, Any]], *, max_chars: int = 2200) -> str:
     """Format compact `[id] "label" (kind)` map so Vayu can call `click_target_id(target_id=...)`."""
     if not targets:
         return ""

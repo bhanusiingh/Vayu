@@ -362,6 +362,7 @@ def test_phase94_scan_screen_targets_click_target_id_scoping_and_xml_500_fallbac
     ]
     targets = scan_screen_targets(
         max_targets=40,
+        include_chrome=True,
         ocr_list_fn=lambda: ocr_lines,
         uia_list_fn=lambda: uia_items,
         own_rects_fn=lambda: [(620, 10, 1300, 88)],

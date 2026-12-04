@@ -473,6 +473,7 @@ class VayuBrain:
         *,
         visual_note: str | None = None,
         extra_system_context: str | None = None,
+        fresh_turn: bool = False,
     ) -> Iterator[StreamEvent]:
         """Stream a chat turn synchronously, yielding structured `StreamEvent` items."""
         user_msg, chat_kwargs = self._prepare_chat_call(
@@ -481,6 +482,7 @@ class VayuBrain:
             tools=tools,
             think=think,
             extra_system_context=extra_system_context,
+            fresh_turn=fresh_turn,
         )
         yield from self._run_sync_stream(chat_kwargs, user_msg=user_msg, visual_note=visual_note)
 
@@ -490,6 +492,7 @@ class VayuBrain:
         think: bool | None = None,
         *,
         extra_system_context: str | None = None,
+        fresh_turn: bool = False,
     ) -> Iterator[StreamEvent]:
         """Continue streaming from existing history (used after appending tool outputs)."""
         _, chat_kwargs = self._prepare_chat_call(
@@ -498,6 +501,7 @@ class VayuBrain:
             tools=tools,
             think=think,
             extra_system_context=extra_system_context,
+            fresh_turn=fresh_turn,
         )
         yield from self._run_sync_stream(chat_kwargs, user_msg=None)
 
@@ -510,6 +514,7 @@ class VayuBrain:
         *,
         visual_note: str | None = None,
         extra_system_context: str | None = None,
+        fresh_turn: bool = False,
     ) -> AsyncIterator[StreamEvent]:
         """Stream a chat turn asynchronously, yielding structured `StreamEvent` items."""
         user_msg, chat_kwargs = self._prepare_chat_call(
@@ -518,6 +523,7 @@ class VayuBrain:
             tools=tools,
             think=think,
             extra_system_context=extra_system_context,
+            fresh_turn=fresh_turn,
         )
         async for event in self._run_async_stream(
             chat_kwargs, user_msg=user_msg, visual_note=visual_note
@@ -530,6 +536,7 @@ class VayuBrain:
         think: bool | None = None,
         *,
         extra_system_context: str | None = None,
+        fresh_turn: bool = False,
     ) -> AsyncIterator[StreamEvent]:
         """Async continuation from existing history after appending tool outputs."""
         _, chat_kwargs = self._prepare_chat_call(
@@ -538,6 +545,7 @@ class VayuBrain:
             tools=tools,
             think=think,
             extra_system_context=extra_system_context,
+            fresh_turn=fresh_turn,
         )
         async for event in self._run_async_stream(chat_kwargs, user_msg=None):
             yield event
@@ -626,30 +634,45 @@ class VayuBrain:
         tools: list[dict[str, Any]] | None,
         think: bool | None,
         extra_system_context: str | None = None,
+        fresh_turn: bool = False,
     ) -> tuple[Message | None, dict[str, Any]]:
         use_think = self.settings.DEFAULT_THINK if think is None else think
         user_msg = Message(role="user", content=user_text, images=images) if user_text is not None else None
 
         prompt_parts = [self.system_prompt]
-        digest = self.context_guard.format_digest()
-        if digest:
-            prompt_parts.append(digest)
+        if not fresh_turn:
+            digest = self.context_guard.format_digest()
+            if digest:
+                prompt_parts.append(digest)
         if extra_system_context and extra_system_context.strip():
             prompt_parts.append(extra_system_context.strip())
         system_content = "\n\n".join(prompt_parts)
 
         max_tool_chars = int(getattr(self.settings, "TOOL_RESULT_MAX_CHARS", MAX_TOOL_RESULT_CHARS))
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_content}]
-        messages.extend(
-            _compact_history_messages(
-                self.history,
-                keep_recent_user_turns=2,
-                max_tool_chars=max_tool_chars,
+        if fresh_turn:
+            if user_msg is not None:
+                messages.append(user_msg.to_ollama_dict())
+            else:
+                # Continuation within the same fresh turn: include only from the last user turn onward
+                last_user_idx = -1
+                for idx, m in enumerate(self.history):
+                    if m.role == "user":
+                        last_user_idx = idx
+                active_slice = self.history[last_user_idx:] if last_user_idx >= 0 else self.history
+                messages.extend(m.to_ollama_dict() for m in active_slice)
+        else:
+            messages.extend(
+                _compact_history_messages(
+                    self.history,
+                    keep_recent_user_turns=2,
+                    max_tool_chars=max_tool_chars,
+                )
             )
-        )
-        if user_msg is not None:
-            messages.append(user_msg.to_ollama_dict())
+            if user_msg is not None:
+                messages.append(user_msg.to_ollama_dict())
 
+        messages = _strip_historical_images(messages)
         budget_ratio = float(getattr(self.settings, "CONTEXT_BUDGET_RATIO", 0.75))
         effective_tools = tools if tools else None
         trimmed_messages = _trim_messages_to_context_budget(
@@ -684,8 +707,8 @@ class VayuBrain:
         visual_note: str | None = None,
     ) -> None:
         if user_msg is not None:
-            if user_msg.images:
-                # Strip heavy base64 images from retained history to keep RAM & prompt_eval fast
+            if user_msg.images and not assistant_msg.tool_calls:
+                # Strip heavy base64 images once the turn finishes (keep during active tool loops)
                 note = visual_note or "[Visual context: image attached and analyzed in this turn]"
                 combined_content = f"{user_msg.content}\n{note}".strip()
                 user_msg = Message(

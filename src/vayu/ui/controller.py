@@ -262,6 +262,8 @@ class VayuUIController(QObject):
         vision_mode: VisionRequestMode | None = None,
         speak: bool | None = None,
         voice_mode: bool = False,
+        vision_scope_override: str | None = None,
+        fresh_vision_turn: bool = False,
     ) -> None:
         """Execute a prompt turn on a background worker thread."""
         cleaned = user_text.strip()
@@ -304,6 +306,8 @@ class VayuUIController(QObject):
                 vision_mode=effective_vision,
                 speak=(False if self.is_silent_stealth else requested_speak),
                 voice_mode=voice_mode,
+                vision_scope_override=vision_scope_override,
+                fresh_vision_turn=fresh_vision_turn,
             )
 
         threading.Thread(target=_worker, name="vayu-hud-turn", daemon=True).start()
@@ -319,19 +323,25 @@ class VayuUIController(QObject):
         self.submit_prompt_async(prompt, vision_mode=mode, speak=self.speak_replies)
 
     def quick_vision_answer_async(self) -> None:
-        """1-press Ghost action (F9): capture screen and answer read-only with zero clicking or focus loss."""
+        """1-press Ghost action (F9): stateless read-only screen Q&A with zero tools."""
         self.submit_prompt_async(
-            "Read what is on my screen and tell me the correct answer concisely. Do not click or open anything.",
+            "Read the question visible on my screen and state the correct answer concisely.",
             vision_mode="screen",
             speak=self.speak_replies,
+            vision_scope_override="read_only",
+            fresh_vision_turn=True,
         )
 
     def quick_vision_click_async(self) -> None:
-        """1-press Ghost action (F10): capture screen and click best target via click_target_id."""
+        """1-press Ghost action (F10): stateless screen scan + click_target_id on best option."""
         self.submit_prompt_async(
-            "Look at my screen and select the correct answer option using click_target_id.",
+            "Read the question and options directly from the attached screenshot and the numbered targets list. "
+            "Call click_target_id(target_id=N) using the exact integer ID of the correct answer option, "
+            "then briefly state which option you selected.",
             vision_mode="screen",
             speak=self.speak_replies,
+            vision_scope_override="screen_action",
+            fresh_vision_turn=True,
         )
 
     def start_ptt_async(self) -> None:
@@ -602,6 +612,8 @@ class VayuUIController(QObject):
         vision_mode: VisionRequestMode | None = None,
         speak: bool = False,
         voice_mode: bool = False,
+        vision_scope_override: str | None = None,
+        fresh_vision_turn: bool = False,
     ) -> None:
         with self._turn_lock:
             self._speech_cancelled.clear()
@@ -674,13 +686,18 @@ class VayuUIController(QObject):
             }
 
             try:
-                events = self.agent.run_turn(
-                    user_text=user_text,
-                    vision_mode=vision_mode,
-                    think=think,
-                    confirm_callback=self._confirm_callback,
-                    voice_mode=voice_mode,
-                )
+                run_kw: dict[str, Any] = {
+                    "user_text": user_text,
+                    "vision_mode": vision_mode,
+                    "think": think,
+                    "confirm_callback": self._confirm_callback,
+                    "voice_mode": voice_mode,
+                }
+                if vision_scope_override is not None:
+                    run_kw["vision_scope_override"] = vision_scope_override
+                if fresh_vision_turn:
+                    run_kw["fresh_vision_turn"] = True
+                events = self.agent.run_turn(**run_kw)
                 for ev in events:
                     if ev.type == "vision_capture":
                         if hid_hud_for_capture:
