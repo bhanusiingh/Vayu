@@ -1,160 +1,184 @@
+# Vayu — Local-First Windows 11 Desktop AI Assistant
 
-# Vayu — Local Multimodal Desktop AI Assistant
-
-![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2011-0078D6?logo=windows11&logoColor=white)
-![LLM](https://img.shields.io/badge/Ollama-qwen3.5%3A4b-000000?logo=ollama&logoColor=white)
-![Execution](https://img.shields.io/badge/Privacy-100%25%20Local-16A34A)
+![LLM](https://img.shields.io/badge/Ollama-qwen3.5%3A4b-000000)
+![UI](https://img.shields.io/badge/UI-PySide6%20Ghost%20HUD-41CD52)
+![Tests](https://img.shields.io/badge/Tests-433%20Passing-22C55E)
 
-**Vayu** is a fast, 100% local Windows 11 desktop AI assistant built with Python, [Ollama (`qwen3.5:4b`)](https://ollama.com/library/qwen3.5), CPU-bound real-time voice I/O, native multimodal vision, and safe OS/browser automation. Engineered to run completely offline on a **6 GB Laptop GPU (NVIDIA RTX 4050)** without VRAM spillover or cloud API costs.
-
----
-
-## Performance Benchmarks (RTX 4050 6 GB + i5-13420H)
-
-| Metric | Measured Result | Engineering Detail |
-| :--- | :--- | :--- |
-| **GPU VRAM Residency** | **100.0% GPU** (`3.13 / 3.13 GB`) | `qwen3.5:4b` pinned with `keep_alive=-1`, Flash Attention & `q8_0` KV cache |
-| **Fast-Path Actions** | **0.2 – 32 ms** | Deterministic router bypasses LLM for single-intent OS/browser commands |
-| **Warm LLM TTFT** | **110 – 170 ms** | Dynamic `think=False` default (`think=True` on demand via `/deep`) |
-| **Generation Speed** | **55 – 62 tok/s** | Zero CPU spillover verified live via `/api/ps` |
-| **Warm TTS First Chunk** | **46 ms** | Preloaded CPU Piper ONNX worker with sentence-level streaming & barge-in |
-| **HTTP Web Reader** | **~390 ms** | `httpx` + `BeautifulSoup` first; lazy Playwright launches only when needed |
-
----
-
-## Architecture: Smart GPU / CPU Split
-
-To keep responses snappy inside a 6 GB VRAM ceiling, Vayu strictly isolates GPU and CPU workloads:
-
-```text
-Mic Input ("Vayu, ...") ──► [CPU] VAD + Wake Word + Faster-Whisper (int8)
-                                              │
-                                              ▼
-                                    ┌───────────────────┐
-                                    │ Fast-Path Router  │──(<50 ms)──► Instant OS / Browser Action
-                                    └─────────┬─────────┘
-                                              │ (multi-step / Q&A / vision)
-                                              ▼
-Screen / Window / Webcam ──► [GPU RTX 4050] Ollama qwen3.5:4b (100% VRAM)
-                                      │                 ▲
-                            (tool calls + loop guard)   │ (tool results)
-                                      ▼                 │
-                            Windows / Browser / WhatsApp / Safety Shield
-                                              │
-                                              ▼
-                      ┌───────────────────────────────────────────────┐
-                      │  Rich Terminal UI (full Markdown & C++ code)  │
-                      │  + SentenceBuffer ──► [CPU] Piper TTS Stream  │
-                      └───────────────────────────────────────────────┘
-
-```
+**Vayu** is a privacy-first, offline-capable AI desktop assistant for Windows 11 powered by local **Ollama (`qwen3.5:4b`)** running at **100% GPU VRAM**, a non-intrusive **PySide6 Ghost HUD**, **37 built-in tools**, **12 native zero-admin Windows quick toggles**, **universal app launching**, **screen vision with WinRT OCR/UIA click grounding**, and **resilient offline voice** (Faster-Whisper + Piper TTS).
 
 ---
 
 ## Key Features
 
-### Brain & Multilingual Intelligence
+### Zero-Focus Ghost HUD & Screen-Share Privacy
+* **No Focus Disruption (`WS_EX_NOACTIVATE`):** Spawns flush at the top-center of your display (`10px` margin, freely draggable) using `SW_SHOWNOACTIVATE` and `WM_MOUSEACTIVATE -> MA_NOACTIVATE`, so summoning or interacting with Vayu never steals OS focus from your active IDE, game, or browser.
+* **Ghost Typing:** Click the input bar to type directly into Vayu via a low-level keyboard hook (`WH_KEYBOARD_LL`) without shifting window focus.
+* **Screen-Share Exclusion (`WDA_EXCLUDEFROMCAPTURE`):** All three overlay surfaces (`VayuHUD`, `VayuWaveOverlay`, `VayuCursorOverlay`) enforce Windows Ring-3 capture exclusion (`0x11`) so Vayu stays hidden during Discord, Google Meet, Zoom, and OBS screen shares.
+* **Clean Wrapping UI:** Dedicated non-overlapping `18px` inline hover-hint strip (zero native `QToolTip` popups) and `FlowLayout` wrapping tool pills with zero horizontal overflow.
 
-* **Dynamic Thinking Mode:** Runs with `think=False` by default for instant conversational speed; use `/deep <prompt>` or `/think on` for step-by-step reasoning and debugging.
-* **Strict English & Romanized Hinglish Matching:** Responds in crisp English for English inputs and clean Latin-script Hinglish (zero Devanagari) for Hinglish inputs.
-* **Developer-First Defaults:** Defaults DSA and algorithm requests to clean, modern **C++** with a 1-sentence time/space complexity summary while keeping spoken replies concise.
-* **Anti-Loop Agent Guard:** Deduplicates repeated tool calls per turn to prevent redundant launches or infinite retry loops.
+### Screen Vision & Pixel-Accurate Grounding
+* **`1280x720` Screen Vision:** Captures the active screen cleanly for multimodal reasoning while staying inside a 6 GB GPU VRAM envelope.
+* **Deterministic Clicking (`click_target_id`, `click_screen_text`, `click_ui_element`):** Combines dark-mode-aware Windows 11 **WinRT OCR** (automatic inversion + 2x upscaling + cross-line word-span matching) and **.NET UIAutomationClient** to locate buttons, options, and window controls by exact physical pixel coordinates—filtering out browser chrome and taskbar clutter automatically.
+* **Normalized `0–1000` Visual Grid:** Falls back to a labeled `0–1000` Pillow coordinate grid for unlabeled icons and canvases.
+* **Scoped Vision Execution:** Read-only screen queries (`F9`) run stateless and tool-free (`tools=[]`) for instant answers, while screen-action prompts (`F10`) scope exclusively to the 5 click/type tools.
 
-### Real-Time Local Voice Pipeline (100% CPU)
+### Dual-Mode Cursor Control
+* **Virtual Mode (`Cursor: Vayu` — Default):** Renders Vayu's own glowing cyan vector cursor (`VayuCursorOverlay`) with click ripples; saves your real cursor position, fires DPI-safe `SendInput` clicks (`MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`), and restores your pointer immediately.
+* **Real Mode (`Cursor: Real`):** Smooth cubic-eased control over the hardware mouse with an instant **human-override kill switch** (nudging your mouse `> 40px` or pressing `Esc` cancels control immediately).
+* Toggle anytime via the top toolbar icon, footer pill, or chat/voice commands.
 
-* **Native "Vayu" Wake Word:** Supports one-breath commands (*"Vayu, open YouTube"*) via lightweight VAD + keyword detection, plus optional custom `openWakeWord` `.onnx` models.
-* **Push-to-Talk & Follow-Up Window:** Switch seamlessly between `--voice` (hands-free) and `--ptt`, with a configurable 10-second active conversation window.
-* **Sentence-Streaming Piper TTS + Barge-In:** Uses [Piper (`OHF-Voice/piper1-gpl`)](https://github.com/OHF-Voice/piper1-gpl) loaded once into memory; speaks complete sentences while tokens are still streaming, strips fenced code blocks so syntax is never read aloud, and interrupts in `<100 ms` via `Esc`/`Space`.
+### 12 Native Windows 11 Quick Toggles (Zero Admin)
+Bundled into one unified `system_toggle` tool backed by a **<50 ms English + Hinglish Fast-Path router** (no LLM latency for routine toggles):
 
-### Safe Windows 11 & Browser Automation
+| Toggle | Native Windows 11 Backend | Example Commands |
+| :--- | :--- | :--- |
+| **Wi-Fi** | WinRT `Windows.Devices.Radios` | `"wifi off"`, `"wifi chalu karo"` |
+| **Bluetooth** | WinRT `Windows.Devices.Radios` | `"bluetooth on"`, `"bluetooth band karo"` |
+| **Mobile Hotspot** | WinRT `NetworkOperatorTetheringManager` (real SSID/password readout) | `"hotspot on"`, `"hotspot kholo"` |
+| **Night Light** | Windows `CloudStore` `BlueLightReduction` registry state | `"night light on"`, `"warm screen off"` |
+| **Display Brightness** | WMI `WmiMonitorBrightnessMethods` | `"brightness 40%"`, `"screen dim karo"` |
+| **Speaker Volume & Mute** | Core Audio `IAudioEndpointVolume` | `"mute audio"`, `"volume 60%"` |
+| **Microphone Mute** | Core Audio capture endpoint | `"mute mic"`, `"mic off"` |
+| **Dark / Light Mode** | `Personalize` registry + `WM_SETTINGCHANGE` broadcast | `"dark mode on"`, `"light mode"` |
+| **Keep Awake (Caffeine)** | Win32 `SetThreadExecutionState` (auto-resets on exit) | `"keep awake on"`, `"sleep band karo"` |
+| **Hide Desktop Icons** | Win32 `SHELLDLL_DefView` toggle | `"hide desktop icons"`, `"show desktop icons"` |
+| **Pin Active Window** | Win32 `SetWindowPos` (`HWND_TOPMOST`) | `"pin this window"`, `"unpin window"` |
+| **Power & Screen** | `LockWorkStation` / `SC_MONITORPOWER` / `SetSuspendState` *(sleep gated by safety confirmation)* | `"lock pc"`, `"turn off screen"` |
 
-* **Native Browser Profile Engine:** Dynamically reads Chrome, Brave, and Edge `Local State` JSON to launch specific profiles (`--profile-directory`), native Guest mode (`--guest`), or create new named profiles (`create_browser_profile`).
-* **Smart Browser & Tab Control:** Instant default-browser launches, Win32 active tab closing (`close_browser_tab`), lazy thread-safe Playwright YouTube playback/media controls (`play_youtube_video`, `browser_control`), and low-RAM `httpx`/`BeautifulSoup` web search & summarization.
-* **WhatsApp Web Automation:** Persistent Playwright profile for searching contacts and drafting/sending WhatsApp messages—strictly gated behind explicit confirmation.
-* **Hardened System File Deletion Shield:** Multi-layer protection (`safety.py`) hard-blocks deleting drive roots, Windows OS folders, `AppData`, top-level user directories (`Desktop`/`Downloads` themselves), Win32 `FILE_ATTRIBUTE_SYSTEM` files, critical system extensions (`.sys`, `.dll`, `.efi`, etc.), `.git`, `.venv`, and Vayu's own codebase. Normal user files remain deletable safely to the Windows Recycle Bin (`send2trash`) with unambiguous confirmation.
+### Universal Windows 11 App Launcher
+* Indexes every installed app on your PC with a 5-minute TTL cache combining **Microsoft Store / UWP AUMIDs** (`Get-StartApps`), **Start Menu `.lnk` shortcuts**, and **Registry `App Paths`** (`HKLM` / `HKCU`).
+* Fuzzy-matches typos and aliases (e.g., `"vs code"`, `"calculator"`, `"nitrosense"`, `"brave"`) and suggests top 3 closest installed apps if not found.
 
-### Eyes of Vayu (Multimodal Vision)
-
-* **Zero Extra VRAM:** Feeds screen captures (`mss`), active-window crops (Win32 `ctypes` + DWM), and single-frame webcam snapshots (auto-released immediately) directly into `qwen3.5:4b`'s native vision projector.
-* **History Hygiene:** Automatically strips heavy base64 image payloads from conversation history after each turn while keeping a compact text summary.
+### Resilient Offline Voice & 16k Context Guard
+* **Offline Voice Pipeline:** Faster-Whisper STT + Piper TTS + OpenWakeWord with resilient PortAudio host-API fallback (**WASAPI → DirectSound → MME → WDM-KS callback adapter**) and automatic NumPy `16 kHz` mono resampling.
+* **16k Context Window Guard (`NUM_CTX = 16384`):** Automatically strips historical screenshots from prior turns, compacts stale tool traces, caps tool outputs at 1,800 chars, trims history at a 75% token budget, and auto-recovers from Ollama HTTP `400` context errors and malformed tool XML (`500` / `-1`).
+* **Persistent SQLite Memory & Lazy CLI:** Local SQLite memory store (`data/vayu_memory.db`) plus a fast terminal mode (`python -m vayu`) that stays completely free of `PySide6` imports.
 
 ---
 
-## Project Structure
+## Default Hotkeys
+
+Vayu defaults to a **modifier-free `single_key` profile** (intercepted cleanly via `WH_KEYBOARD_LL`), with a `legacy` (`Ctrl+Alt+*`) profile available in `.env`. Every key is customizable via `.env`.
+
+| Key (`single_key`) | Action |
+| :--- | :--- |
+| **`F8`** | Show / Hide Vayu Ghost HUD |
+| **`F9`** | 1-Press Quick Screen Read & Answer (stateless, zero-tool vision) |
+| **`F10`** | 1-Press Quick Screen Scan & Click (`click_target_id`) |
+| **`F7`** | Push-to-Talk Voice Input |
+| **`F6`** | Toggle Click-Through Pass-Through Mode |
+| **`Pause`** *(configurable, e.g. `Insert`)* | Instant Panic Hide (HUD + Wave + Cursor) |
+| **`ScrollLock`** *(configurable, e.g. `F12`)* | Quit Vayu cleanly |
+
+> **Tip for compact laptop keyboards:** If your keyboard lacks `Pause` or `ScrollLock`, set `HOTKEY_PANIC_HIDE=Insert` and `HOTKEY_QUIT=F12` in `.env`.
+
+---
+
+## Project Architecture
 
 ```text
 Vayu/
-├── pyproject.toml
-├── requirements.txt
-├── .env.example
 ├── src/vayu/
-│   ├── __main__.py              # Rich CLI + --voice / --ptt entry points
-│   ├── config.py                # Pydantic Settings tuned for RTX 4050
+│   ├── __main__.py              # Entry point (lazy CLI vs. PySide6 HUD)
+│   ├── config.py                # Pydantic settings & defaults
 │   ├── core/
-│   │   ├── agent.py             # Multi-step tool loop, Fast-Path & anti-loop guard
-│   │   ├── brain.py             # Sync/async streaming Ollama client (vision + tools)
-│   │   ├── diagnostics.py       # Ollama health & /api/ps VRAM residency checks
-│   │   ├── fast_path.py         # Sub-50 ms deterministic command router
-│   │   ├── prompts.py           # Vayu persona, Hinglish rules & C++ DSA default
-│   │   ├── text_utils.py        # split_for_speech() & streaming SentenceBuffer
-│   │   └── types.py             # Message, StreamEvent, AgentEvent, TurnMetrics
+│   │   ├── agent.py             # Tool loop, vision scoping, Fast-Path dispatch
+│   │   ├── brain.py             # Ollama client, 16k context guard, XML/400 retry
+│   │   ├── fast_path.py         # <50ms English + Hinglish regex router
+│   │   ├── prompts.py           # System prompt & strict click hierarchy
+│   │   └── safety.py            # Confirmation gates for destructive/sleep actions
 │   ├── tools/
-│   │   ├── builtin.py           # Tool registry builder
-│   │   ├── registry.py          # Ollama JSON Schema tool registry
-│   │   ├── filesystem.py        # Safe file/folder CRUD & Recycle Bin deletion
-│   │   ├── safety.py            # Multi-layer Windows OS deletion shield
-│   │   ├── browser.py           # Website launch, web search & browser tools
-│   │   ├── browser_profiles.py  # Chrome/Brave/Edge Local State discovery & creation
-│   │   ├── browser_controller.py# Lazy thread-safe Playwright worker & idle shutdown
-│   │   ├── web_reader.py        # Fast httpx + BeautifulSoup extractor & DDG search
-│   │   ├── desktop_control.py   # Win32 window focus & real browser tab closing
-│   │   ├── whatsapp.py          # Confirmation-gated WhatsApp Web automation
-│   │   └── system.py            # Allowlisted apps, psutil stats, time, clipboard
-│   ├── voice/
-│   │   ├── audio.py             # 16 kHz sounddevice capture, VAD & chimes
-│   │   ├── stt.py               # CPU int8 Faster-Whisper + vocabulary tuning
-│   │   ├── tts.py               # Preloaded streaming Piper TTS + <100 ms barge-in
-│   │   ├── wakeword.py          # "Vayu" VAD-keyword & openWakeWord ONNX detector
-│   │   └── session.py           # Hands-free & PTT voice loop + spoken confirmations
+│   │   ├── app_indexer.py       # Universal UWP + Start Menu + Registry indexer
+│   │   ├── system_toggles.py    # 12 native Windows 11 quick toggles
+│   │   ├── screen_grounding.py  # Dark-mode WinRT OCR, UIA, Set-of-Mark targets
+│   │   ├── cursor_control.py    # Dual-mode (virtual/real) DPI-safe SendInput engine
+│   │   ├── desktop_control.py   # Window focus & external HWND helpers
+│   │   └── builtin.py           # 37 registered tool definitions
+│   ├── ui/
+│   │   ├── hud.py               # Ghost HUD, top toolbar, non-overlapping hint strip
+│   │   ├── cursor_overlay.py    # Stealth cyan virtual cursor & click ripple
+│   │   ├── flow_layout.py       # Wrapping badge layout (zero horizontal overflow)
+│   │   ├── hotkeys.py           # WH_KEYBOARD_LL swallowing hook & RegisterHotKey fallback
+│   │   └── stealth.py           # WDA_EXCLUDEFROMCAPTURE & WS_EX_NOACTIVATE helpers
 │   ├── vision/
-│   │   ├── capture.py           # mss screen, Win32 window & lazy OpenCV webcam
-│   │   └── router.py            # Natural English/Hinglish visual intent detector
-│   ├── memory/                  # (Phase 6) SQLite FTS5 persistent memory & RollingContextGuard
-│   │   ├── store.py             # Thread-safe WAL + FTS5 facts & chat archive
-│   │   └── context.py           # <5 ms recall injector & rolling turn summary
-│   └── ui/                      # (Phase 7) Floating desktop HUD, hotkeys & tray daemon
-│       ├── theme.py             # Obsidian dark palette & QSS tokens
-│       ├── icons.py             # QPainter vector icons & animated VayuStateOrb
-│       ├── markdown_blocks.py   # Streaming code/prose splitter & syntax-highlighted cards
-│       ├── hotkeys.py           # Zero-admin Win32 RegisterHotKey filter
-│       ├── controller.py        # Non-blocking worker thread bridge (AI/Voice/Vision)
-│       ├── hud.py               # Frameless top-center HUD & modal-free confirmations
-│       ├── tray.py              # Windows System Tray daemon & menu
-│       └── app.py               # Software-GL zero-VRAM QApplication & single-instance IPC
+│   │   ├── capture.py           # 1280x720 mss capture + 0-1000 Pillow click grid
+│   │   └── router.py            # Vision intent & click-grid classification
+│   └── voice/
+│       ├── audio.py             # Resilient WASAPI/DirectSound/MME/WDM-KS mic capture
+│       ├── stt.py / tts.py      # Offline Faster-Whisper & Piper TTS
+│       └── session.py           # Barge-in & spoken interrupt management
 ├── scripts/
-│   ├── launch_vayu.bat          # Console-free HUD launcher (`pythonw -m vayu --hud`)
-│   └── launch_vayu.vbs          # Silent tray daemon autostart (`pythonw -m vayu --hud --tray`)
-└── tests/                       # Comprehensive unit, UI, & safety test suite
-
+│   └── build_exe.py             # PyInstaller standalone Vayu.exe builder
+├── tests/                       # 433 unit & headless UI tests
+└── .env.example                 # Configuration template
 ```
 
 ---
 
-## Quick Start (Windows 11)
+## Quick Start
 
-### 1. Install Ollama & Configure RTX 4050 VRAM Settings
+### Prerequisites
+* **OS:** Windows 11 (64-bit)
+* **Python:** 3.12+
+* **Local LLM:** [Ollama](https://ollama.com/) with `qwen3.5:4b` pulled (`ollama pull qwen3.5:4b`)
+* **Hardware Recommended:** NVIDIA GPU with 6 GB+ VRAM (tested at 100% VRAM on RTX 4050 Laptop GPU)
 
+### 1. Clone & Install
 ```powershell
-winget install -e --id Ollama.Ollama
-
-# Enable Flash Attention + quantized KV cache so 16K–32K context stays 100% on a 6 GB GPU
-[System.Environment]::SetEnvironmentVariable("OLLAMA_FLASH_ATTENTION", "1", "User")
-[System.Environment]::SetEnvironmentVariable("OLLAMA_KV_CACHE_TYPE", "q8_0", "User")
-
+git clone [https://github.com/bhanusiingh/Vayu.git](https://github.com/bhanusiingh/Vayu.git)
+cd Vayu
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -e ".[dev]"
+Copy-Item .env.example .env
 ```
 
-Restart Ollama from the system tray so it loads the environment variables, then pull the multimodal model:
+### 2. Run Vayu
+* **Desktop Ghost HUD:**
+  ```powershell
+  .\.venv\Scripts\python.exe -m vayu --hud
+  ```
+* **Lightweight CLI (zero PySide6 imports):**
+  ```powershell
+  .\.venv\Scripts\python.exe -m vayu
+  ```
+
+### 3. Build Standalone `Vayu.exe`
+```powershell
+.\.venv\Scripts\python.exe scripts\build_exe.py --name Vayu
+Copy-Item .env dist\Vayu\.env -Force
+if (Test-Path models) { Copy-Item models dist\Vayu\models -Recurse -Force }
+.\dist\Vayu\Vayu.exe
+```
+
+---
+
+## Running the Test Suite
+
+```powershell
+$env:QT_QPA_PLATFORM="offscreen"
+.\.venv\Scripts\pytest.exe -v
+```
+* **Status:** `433 passed` covering the 16k context guard, tool routing, universal app indexing, all 12 Windows quick toggles, WinRT OCR/UIA click grounding, dual-mode cursor control, Ghost HUD focus retention, `WH_KEYBOARD_LL` hotkeys, and resilient microphone fallback.
+
+---
+
+## Future Scope & Roadmap
+
+* **Remote Phone Companion (Control Laptop from Phone):** A lightweight, PIN-protected local FastAPI web interface reachable from a smartphone over LAN or Mobile Hotspot—allowing you to send text/voice commands, trigger Windows quick toggles (volume, brightness, media, lock/sleep, apps), check laptop status, and chat with your local GPU-hosted Vayu instance from across the room when away from your desk.
+* **Pinned Core Memory:** Always-on user profile and standing-instruction memory cards injected cleanly on every turn without manual repetition.
+* **Silent Windows Startup Mode:** One-click Windows startup registration (`Vayu.exe --tray`) for seamless background launch at boot.
+* **Custom Multi-Step Routines & Macros:** User-defined voice/chat workflows (e.g., `"coding mode"` -> open VS Code, start Docker, enable Keep Awake, dim screen to 60%).
+* **Compact Laptop Hotkey Defaults:** Native `Insert` (Panic Hide) and `Numpad *` (Quit) presets for keyboards without dedicated `Pause`/`ScrollLock` keys.
+
+---
+
+## Author
+
+Built by **[Bhanu Pratap Singh](https://github.com/bhanusiingh)** (`linkedin.com/in/bhanup-singh`).
+tart Ollama from the system tray so it loads the environment variables, then pull the multimodal model:
 
 ```powershell
 ollama pull qwen3.5:4b
