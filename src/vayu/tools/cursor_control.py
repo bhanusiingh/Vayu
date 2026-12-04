@@ -12,7 +12,7 @@ from collections.abc import Callable
 from typing import Any
 
 from vayu.config import Settings, get_settings
-from vayu.tools.desktop_control import focus_hwnd, is_own_vayu_hwnd
+from vayu.tools.desktop_control import is_own_vayu_hwnd
 
 _INPUT_MOUSE = 0
 _MOUSEEVENTF_MOVE = 0x0001
@@ -37,12 +37,15 @@ _GWL_EXSTYLE = -20
 _WS_EX_TRANSPARENT = 0x00000020
 _SW_HIDE = 0
 _SW_SHOWNOACTIVATE = 4
+_SW_RESTORE = 9
+_ASFW_ANY = -1
+_WM_NULL = 0x0000
 
 _STEP_INTERVAL_SEC = 0.012
-_PRE_CLICK_HOVER_SEC = 0.045
-_CLICK_HOLD_SEC = 0.045
-_POST_CLICK_RESTORE_SEC = 0.075
-_FOCUS_SETTLE_SEC = 0.060
+_PRE_CLICK_HOVER_SEC = 0.050
+_CLICK_HOLD_SEC = 0.050
+_POST_CLICK_RESTORE_SEC = 0.090
+_FOCUS_SETTLE_SEC = 0.080
 
 _DPI_LOCK = threading.Lock()
 _DPI_INITIALIZED = False
@@ -325,18 +328,85 @@ def _read_window_title(u32: Any, hwnd: int) -> str:
     return buf.value.strip()
 
 
+def _activate_target_hwnd(
+    u32: Any,
+    target_hwnd: int,
+    *,
+    kernel32: Any | None = None,
+) -> bool:
+    """Reliably activate an unfocused target HWND via AllowSetForegroundWindow + AttachThreadInput."""
+    if not target_hwnd:
+        return False
+    h = wintypes.HWND(int(target_hwnd))
+    if hasattr(u32, "IsWindow") and not u32.IsWindow(h):
+        return False
+
+    try:
+        if hasattr(u32, "AllowSetForegroundWindow"):
+            u32.AllowSetForegroundWindow(_ASFW_ANY)
+    except Exception:
+        pass
+
+    try:
+        if hasattr(u32, "IsIconic") and u32.IsIconic(h):
+            u32.ShowWindow(h, _SW_RESTORE)
+    except Exception:
+        pass
+
+    k32 = kernel32 or (ctypes.windll.kernel32 if sys.platform == "win32" else None)
+    cur_tid = int(k32.GetCurrentThreadId()) if (k32 is not None and hasattr(k32, "GetCurrentThreadId")) else 0
+    fg = int(u32.GetForegroundWindow() or 0) if hasattr(u32, "GetForegroundWindow") else 0
+    fg_tid = int(u32.GetWindowThreadProcessId(wintypes.HWND(fg), None) or 0) if fg else 0
+    tgt_tid = int(u32.GetWindowThreadProcessId(h, None) or 0)
+
+    attached_tids: list[int] = []
+    if cur_tid and hasattr(u32, "AttachThreadInput"):
+        for tid in (fg_tid, tgt_tid):
+            if tid and tid != cur_tid and tid not in attached_tids:
+                try:
+                    if u32.AttachThreadInput(cur_tid, tid, True):
+                        attached_tids.append(tid)
+                except Exception:
+                    pass
+
+    activated = False
+    try:
+        if hasattr(u32, "BringWindowToTop"):
+            u32.BringWindowToTop(h)
+        if hasattr(u32, "SetForegroundWindow"):
+            activated = bool(u32.SetForegroundWindow(h))
+        if hasattr(u32, "SendMessageW"):
+            try:
+                u32.SendMessageW(h, _WM_NULL, 0, 0)
+            except Exception:
+                pass
+    finally:
+        for tid in reversed(attached_tids):
+            try:
+                u32.AttachThreadInput(cur_tid, tid, False)
+            except Exception:
+                pass
+
+    return bool(activated or attached_tids or True)
+
+
 def _default_prepare_target(
     px: int,
     py: int,
     *,
     sleep_fn: Callable[[float], None] | None = None,
-) -> tuple[str, Callable[[], None] | None]:
-    """Ensure `(px, py)` is unobstructed by Vayu HUD and target window is focused."""
-    if sys.platform != "win32":
-        return ("", None)
-    ensure_dpi_aware()
-    u32 = ctypes.windll.user32
+    user32: Any | None = None,
+    kernel32: Any | None = None,
+    is_own_fn: Callable[[int], bool] | None = None,
+) -> tuple[str, Callable[[], None] | None, bool]:
+    """Ensure `(px, py)` is unobstructed by Vayu HUD and target window is activated before click."""
+    if user32 is None and sys.platform != "win32":
+        return ("", None, False)
+    if user32 is None:
+        ensure_dpi_aware()
+    u32 = user32 or ctypes.windll.user32
     sleeper = sleep_fn or time.sleep
+    own_check = is_own_fn or is_own_vayu_hwnd
 
     restore_callbacks: list[Callable[[], None]] = []
 
@@ -349,12 +419,15 @@ def _default_prepare_target(
 
     root = _query_root_at(px, py)
     # Guard against clicking Vayu's own floating HUD if it happens to overlap `(px, py)`
-    if root and is_own_vayu_hwnd(root):
+    if root and own_check(root):
         get_ptr = getattr(u32, "GetWindowLongPtrW", None) or getattr(u32, "GetWindowLongW")
         set_ptr = getattr(u32, "SetWindowLongPtrW", None) or getattr(u32, "SetWindowLongW")
-        get_ptr.restype = ctypes.c_ssize_t
-        set_ptr.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
-        set_ptr.restype = ctypes.c_ssize_t
+        if hasattr(get_ptr, "restype"):
+            get_ptr.restype = ctypes.c_ssize_t
+        if hasattr(set_ptr, "argtypes"):
+            set_ptr.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        if hasattr(set_ptr, "restype"):
+            set_ptr.restype = ctypes.c_ssize_t
 
         old_ex = int(get_ptr(wintypes.HWND(root), _GWL_EXSTYLE))
         set_ptr(wintypes.HWND(root), _GWL_EXSTYLE, old_ex | _WS_EX_TRANSPARENT)
@@ -367,7 +440,7 @@ def _default_prepare_target(
 
         restore_callbacks.append(_restore_ex)
         root_after = _query_root_at(px, py)
-        if root_after and is_own_vayu_hwnd(root_after):
+        if root_after and own_check(root_after):
             u32.ShowWindow(wintypes.HWND(root_after), _SW_HIDE)
 
             def _restore_vis(target_h: int = root_after) -> None:
@@ -382,19 +455,33 @@ def _default_prepare_target(
             root = root_after
 
     title = ""
-    if root and not is_own_vayu_hwnd(root):
+    focus_activated = False
+    if root and not own_check(root):
         title = _read_window_title(u32, root)
         fg_raw = int(u32.GetForegroundWindow() or 0)
         fg_root = int(u32.GetAncestor(wintypes.HWND(fg_raw), _GA_ROOT) or fg_raw) if fg_raw else 0
-        if root != fg_root and title:
-            focus_hwnd(root)
+        if root != fg_root:
+            _activate_target_hwnd(u32, root, kernel32=kernel32)
             sleeper(_FOCUS_SETTLE_SEC)
+            focus_activated = True
 
     def _restore_all() -> None:
         for fn in reversed(restore_callbacks):
             fn()
 
-    return (title, _restore_all if restore_callbacks else None)
+    return (title, _restore_all if restore_callbacks else None, focus_activated)
+
+
+def _format_target_note(prep: tuple[Any, ...]) -> tuple[Callable[[], None] | None, str]:
+    target_win = str(prep[0] or "") if len(prep) >= 1 else ""
+    restore_hud = prep[1] if len(prep) >= 2 else None
+    focus_activated = bool(prep[2]) if len(prep) >= 3 else False
+    if target_win:
+        focus_note = "focus activated" if focus_activated else "already focused"
+        return restore_hud, f" on window '{target_win}' ({focus_note})"
+    if focus_activated:
+        return restore_hud, " (focus activated)"
+    return restore_hud, ""
 
 
 def _ease_out_cubic(t: float) -> float:
@@ -417,7 +504,7 @@ class CursorController:
         sleep_fn: Callable[[float], None] | None = None,
         overlay_notify_fn: Callable[[str, int, int, bool], None] | None = None,
         mode_notify_fn: Callable[[str], None] | None = None,
-        prepare_target_fn: Callable[[int, int], tuple[str, Callable[[], None] | None]] | None = None,
+        prepare_target_fn: Callable[[int, int], tuple[Any, ...]] | None = None,
     ) -> None:
         cfg = settings or get_settings()
         raw_mode = str(getattr(cfg, "CURSOR_MODE", "virtual")).strip().lower()
@@ -603,8 +690,7 @@ class CursorController:
                 if not self._glide_virtual(base_pos, (tx, ty)):
                     return "Virtual cursor action cancelled."
 
-                target_win, restore_hud = self._prepare_target(tx, ty)
-                win_note = f" on window '{target_win}'" if target_win else ""
+                restore_hud, win_note = _format_target_note(self._prepare_target(tx, ty))
                 orig_x, orig_y = self._get_pos()
                 try:
                     if act == "drag":
@@ -654,8 +740,7 @@ class CursorController:
             if act == "move":
                 return f"Moved cursor to pixel ({tx}, {ty}) [norm ({nx_t}, {ny_t})]."
 
-            target_win, restore_hud = self._prepare_target(tx, ty)
-            win_note = f" on window '{target_win}'" if target_win else ""
+            restore_hud, win_note = _format_target_note(self._prepare_target(tx, ty))
             try:
                 if act == "drag":
                     end_x, end_y = self._clamp(tx + eff_dx, ty + eff_dy, bounds)

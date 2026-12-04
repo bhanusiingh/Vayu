@@ -9,7 +9,7 @@ import time
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any, Literal
 
-from vayu.core.brain import VayuBrain
+from vayu.core.brain import _XML_RECOVERY_NUDGE, VayuBrain, is_malformed_tool_xml_error
 from vayu.core.fast_path import FastPathRouter
 from vayu.core.types import AgentEvent, Message, ToolExecutionResult, TurnMetrics
 from vayu.memory.context import MemoryContextBuilder
@@ -27,7 +27,8 @@ VisionRequestMode = Literal["screen", "screen_hd", "window", "webcam"]
 
 _VISION_ACTION_CUE_RE = re.compile(
     r"\b(?:create|write|save|open|delete|remove|copy|clipboard|search|play|close|"
-    r"click|tap|press|select|choose|mcq|option|button|icon|checkbox|submit|"
+    r"click|clck|tap|press|select|slect|choose|pick|mcq|quiz|solve|answer|answr|corre|"
+    r"option|button|icon|checkbox|submit|"
     r"message|whatsapp|remember|forget|profile|banao|likho|kholo|hatao|yaad)\b",
     re.IGNORECASE,
 )
@@ -231,10 +232,10 @@ class VayuAgent:
                 if use_click_grid:
                     visual_note += (
                         "\nCoordinate grid overlay is normalized 0-1000 (x=0 left to 1000 right, "
-                        "y=0 top to 1000 bottom). Prefer click_screen_text(text=...) for any visible "
-                        "text/MCQ option and click_ui_element(name=..., window_title=...) for window "
-                        "buttons like Close/Minimize. Only use mouse_action(x, y, coord_space='norm1000') "
-                        "for unlabeled graphics."
+                        "y=0 top to 1000 bottom). Call click_screen_text(text=...) FIRST with a "
+                        "short 2-5 word phrase from the target option/button, or click_ui_element(name=..., window_title=...) "
+                        "for window controls like Close/Minimize. Only use mouse_action(x, y, coord_space='norm1000') "
+                        "for unlabeled graphics. NEVER call read_selected_text or take_screenshot to inspect this image."
                     )
                 yield AgentEvent(
                     type="vision_capture",
@@ -304,38 +305,51 @@ class VayuAgent:
         reply_parts: list[str] = []
 
         for iteration in range(self.max_iterations):
-            if iteration == 0:
-                chat_kwargs: dict[str, Any] = {
-                    "user_text": user_text,
-                    "images": images,
-                    "tools": ollama_tools,
-                    "think": think,
-                }
-                if visual_note is not None:
-                    chat_kwargs["visual_note"] = visual_note
-                if extra_system_context is not None:
-                    chat_kwargs["extra_system_context"] = extra_system_context
-                stream = self.brain.chat_stream(**chat_kwargs)
-            else:
-                cont_kwargs: dict[str, Any] = {
-                    "tools": ollama_tools,
-                    "think": think,
-                }
-                if extra_system_context is not None:
-                    cont_kwargs["extra_system_context"] = extra_system_context
-                stream = self.brain.continue_stream(**cont_kwargs)
-
             turn_tool_calls: list[dict[str, Any]] = []
-            for event in stream:
-                if event.type == "thinking":
-                    yield AgentEvent(type="thinking", text=event.text)
-                elif event.type == "content":
-                    reply_parts.append(event.text)
-                    yield AgentEvent(type="content", text=event.text)
-                elif event.type == "tool_call" and event.tool_call is not None:
-                    turn_tool_calls.append(event.tool_call)
-                elif event.type == "done":
-                    last_metrics = event.metrics
+            xml_retried = False
+            while True:
+                turn_tool_calls.clear()
+                ctx = extra_system_context
+                if xml_retried:
+                    ctx = f"{extra_system_context}\n\n{_XML_RECOVERY_NUDGE}".strip() if extra_system_context else _XML_RECOVERY_NUDGE
+                if iteration == 0:
+                    chat_kwargs: dict[str, Any] = {
+                        "user_text": user_text,
+                        "images": images,
+                        "tools": ollama_tools,
+                        "think": think,
+                    }
+                    if visual_note is not None:
+                        chat_kwargs["visual_note"] = visual_note
+                    if ctx is not None:
+                        chat_kwargs["extra_system_context"] = ctx
+                    stream = self.brain.chat_stream(**chat_kwargs)
+                else:
+                    cont_kwargs: dict[str, Any] = {
+                        "tools": ollama_tools,
+                        "think": think,
+                    }
+                    if ctx is not None:
+                        cont_kwargs["extra_system_context"] = ctx
+                    stream = self.brain.continue_stream(**cont_kwargs)
+
+                try:
+                    for event in stream:
+                        if event.type == "thinking":
+                            yield AgentEvent(type="thinking", text=event.text)
+                        elif event.type == "content":
+                            reply_parts.append(event.text)
+                            yield AgentEvent(type="content", text=event.text)
+                        elif event.type == "tool_call" and event.tool_call is not None:
+                            turn_tool_calls.append(event.tool_call)
+                        elif event.type == "done":
+                            last_metrics = event.metrics
+                    break
+                except Exception as exc:
+                    if not xml_retried and not getattr(exc, "_vayu_xml_retried", False) and is_malformed_tool_xml_error(exc):
+                        xml_retried = True
+                        continue
+                    raise
 
             if not turn_tool_calls:
                 had_pending_tools = False

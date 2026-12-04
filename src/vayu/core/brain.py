@@ -18,6 +18,34 @@ from vayu.core.types import Message, StreamEvent, TurnMetrics
 from vayu.memory.context import RollingContextGuard
 
 _INT_PATTERN = re.compile(r"^-?\d+$")
+_XML_RECOVERY_NUDGE = (
+    "Your previous tool call had invalid XML syntax. Call ONE tool with short plain "
+    "ASCII arguments (2-5 words for click_screen_text)."
+)
+
+
+def is_malformed_tool_xml_error(exc: BaseException) -> bool:
+    """Detect Ollama malformed XML tool-call errors (including HTTP/stream status -1)."""
+    msg = str(exc or "").lower()
+    if "xml syntax error" in msg or "closed by </" in msg:
+        return True
+    status = getattr(exc, "status_code", None)
+    if (status == -1 or "status code: -1" in msg or "status_code=-1" in msg) and any(
+        tok in msg for tok in ("xml", "parameter", "function", "tool", "<")
+    ):
+        return True
+    return False
+
+
+def _with_xml_recovery_nudge(chat_kwargs: dict[str, Any]) -> dict[str, Any]:
+    updated = dict(chat_kwargs)
+    msgs = [dict(m) for m in (chat_kwargs.get("messages") or [])]
+    if msgs and msgs[0].get("role") == "system":
+        msgs[0]["content"] = f"{msgs[0].get('content', '')}\n\n{_XML_RECOVERY_NUDGE}".strip()
+    else:
+        msgs.insert(0, {"role": "system", "content": _XML_RECOVERY_NUDGE})
+    updated["messages"] = msgs
+    return updated
 
 
 def resolve_keep_alive(value: str | int | float) -> int | float | str:
@@ -306,14 +334,26 @@ class VayuBrain:
         user_msg: Message | None,
         visual_note: str | None = None,
     ) -> Iterator[StreamEvent]:
-        acc = _TurnAccumulator(start_time=time.perf_counter())
-        stream = self.client.chat(**chat_kwargs)
-        for chunk in stream:
-            for event in acc.process_chunk(chunk):
-                yield event
-
-        self._commit_turn(user_msg, acc.build_assistant_message(), visual_note=visual_note)
-        yield acc.build_done_event()
+        for attempt in range(2):
+            acc = _TurnAccumulator(start_time=time.perf_counter())
+            call_kwargs = chat_kwargs if attempt == 0 else _with_xml_recovery_nudge(chat_kwargs)
+            try:
+                stream = self.client.chat(**call_kwargs)
+                for chunk in stream:
+                    for event in acc.process_chunk(chunk):
+                        yield event
+                self._commit_turn(user_msg, acc.build_assistant_message(), visual_note=visual_note)
+                yield acc.build_done_event()
+                return
+            except Exception as exc:
+                if attempt == 0 and is_malformed_tool_xml_error(exc):
+                    continue
+                if attempt == 1:
+                    try:
+                        setattr(exc, "_vayu_xml_retried", True)
+                    except Exception:
+                        pass
+                raise
 
     async def _run_async_stream(
         self,
@@ -322,14 +362,26 @@ class VayuBrain:
         user_msg: Message | None,
         visual_note: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
-        acc = _TurnAccumulator(start_time=time.perf_counter())
-        stream = await self.async_client.chat(**chat_kwargs)
-        async for chunk in stream:
-            for event in acc.process_chunk(chunk):
-                yield event
-
-        self._commit_turn(user_msg, acc.build_assistant_message(), visual_note=visual_note)
-        yield acc.build_done_event()
+        for attempt in range(2):
+            acc = _TurnAccumulator(start_time=time.perf_counter())
+            call_kwargs = chat_kwargs if attempt == 0 else _with_xml_recovery_nudge(chat_kwargs)
+            try:
+                stream = await self.async_client.chat(**call_kwargs)
+                async for chunk in stream:
+                    for event in acc.process_chunk(chunk):
+                        yield event
+                self._commit_turn(user_msg, acc.build_assistant_message(), visual_note=visual_note)
+                yield acc.build_done_event()
+                return
+            except Exception as exc:
+                if attempt == 0 and is_malformed_tool_xml_error(exc):
+                    continue
+                if attempt == 1:
+                    try:
+                        setattr(exc, "_vayu_xml_retried", True)
+                    except Exception:
+                        pass
+                raise
 
     def _prepare_chat_call(
         self,

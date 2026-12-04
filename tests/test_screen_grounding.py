@@ -126,6 +126,8 @@ def test_find_and_click_ui_element_locates_close_button_and_validates_scripts(tm
         assert call["cmd"][0] == "powershell.exe"
         assert "-WindowStyle" in call["cmd"] and "Hidden" in call["cmd"]
         assert call["kw"].get("shell") is False
+        if "AvailableRecognizerLanguages" in call["cmd"][-1]:
+            assert "TryCreateFromLanguage" in call["cmd"][-1]
 
 
 def test_vision_router_click_grid_and_pillow_overlay(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -202,3 +204,128 @@ def test_grounding_tools_registered_side_effect_norm1000_default_and_prompt() ->
     assert "click_screen_text" in prompt
     assert "click_ui_element" in prompt
     assert "norm1000" in prompt
+    assert "read_selected_text" in prompt
+
+    read_sel_spec = reg.get_spec("read_selected_text")
+    assert read_sel_spec is not None
+    assert "select the correct answer" in read_sel_spec.description
+
+
+def test_dark_mode_upscale_rescale_wrapped_multiline_hud_exclusion_and_fallbacks(tmp_path: Path) -> None:
+    # 1. Dark PNG (mean_luma < 135) must trigger inverted + 2x upscaled PNG and divide OCR coords by scale
+    dark_png = tmp_path / "dark_quiz.png"
+    Image.new("RGB", (640, 260), (0x30, 0x31, 0x34)).save(dark_png)
+
+    observed_inputs: list[tuple[tuple[int, int], float]] = []
+
+    def fake_dark_ocr(path: Path) -> list[dict[str, Any]]:
+        from PIL import ImageStat
+
+        with Image.open(path) as im:
+            mean_l = float(ImageStat.Stat(im.convert("L")).mean[0])
+            observed_inputs.append((im.size, mean_l))
+        # Return coords in 2x upscaled space (1280x520) -> must divide by 2.0 back to physical pixels
+        return [
+            # Inside HUD box (top 200..440, 10..60 in 1x -> 400..880, 20..120 in 2x) -> excluded!
+            {
+                "text": "Just-in-Time (JIT) compiler",
+                "words": [
+                    {"text": "Just-in-Time", "x": 420, "y": 30, "w": 160, "h": 28},
+                    {"text": "(JIT)", "x": 590, "y": 30, "w": 60, "h": 28},
+                    {"text": "compiler", "x": 660, "y": 30, "w": 110, "h": 28},
+                ],
+            },
+            # Real dark-mode Brave MCQ 1-line hyphenated option (at 1x y=80, x=24..274)
+            {
+                "text": "B. Just-in-Time (JIT) compiler",
+                "words": [
+                    {"text": "B.", "x": 48, "y": 160, "w": 28, "h": 30},
+                    {"text": "Just-in-Time", "x": 86, "y": 160, "w": 180, "h": 30},
+                    {"text": "(JIT)", "x": 278, "y": 160, "w": 64, "h": 30},
+                    {"text": "compiler", "x": 354, "y": 160, "w": 140, "h": 30},
+                ],
+            },
+            # Wrapped 2-line MCQ option (line A at 1x y=130, line B at 1x y=156)
+            {
+                "text": "B. Value types are typically allocated on the stack",
+                "words": [
+                    {"text": "B.", "x": 48, "y": 260, "w": 28, "h": 28},
+                    {"text": "Value", "x": 86, "y": 260, "w": 76, "h": 28},
+                    {"text": "types", "x": 170, "y": 260, "w": 74, "h": 28},
+                    {"text": "are", "x": 252, "y": 260, "w": 46, "h": 28},
+                    {"text": "typically", "x": 306, "y": 260, "w": 110, "h": 28},
+                    {"text": "allocated", "x": 424, "y": 260, "w": 120, "h": 28},
+                    {"text": "on", "x": 552, "y": 260, "w": 36, "h": 28},
+                    {"text": "the", "x": 596, "y": 260, "w": 46, "h": 28},
+                    {"text": "stack", "x": 650, "y": 260, "w": 74, "h": 28},
+                ],
+            },
+            {
+                "text": "unless boxed or captured by a closure.",
+                "words": [
+                    {"text": "unless", "x": 96, "y": 312, "w": 84, "h": 28},
+                    {"text": "boxed", "x": 188, "y": 312, "w": 80, "h": 28},
+                    {"text": "or", "x": 276, "y": 312, "w": 30, "h": 28},
+                    {"text": "captured", "x": 314, "y": 312, "w": 114, "h": 28},
+                    {"text": "by", "x": 436, "y": 312, "w": 34, "h": 28},
+                    {"text": "a", "x": 478, "y": 312, "w": 20, "h": 28},
+                    {"text": "closure.", "x": 506, "y": 312, "w": 100, "h": 28},
+                ],
+            },
+        ]
+
+    # Verify dark invert + 2x upscale triggered, HUD hit excluded, hyphenated tokens match, and coords scaled by 1/2
+    jit_hits = find_text_on_screen(
+        "just in time jit compiler",
+        capture_png_fn=lambda _m: (dark_png, (0, 0, 640, 260)),
+        ocr_runner_fn=fake_dark_ocr,
+        own_rects_fn=lambda: [(200, 10, 440, 60)],
+    )
+    assert observed_inputs and observed_inputs[0][0] == (1280, 520)
+    assert observed_inputs[0][1] > 180.0  # inverted from dark background!
+    assert len(jit_hits) == 1
+    assert jit_hits[0]["cy"] == 87 or 85 <= jit_hits[0]["cy"] <= 90  # 1x y=[80..95] -> ~87, NOT HUD y=15..30!
+    assert 140 <= jit_hits[0]["cx"] <= 150  # 1x x=[43..247] -> 145
+
+    # Verify cross-line wrapped MCQ match clicks the center of the FIRST matched line!
+    wrapped_hits = find_text_on_screen(
+        "allocated on the stack unless boxed",
+        capture_png_fn=lambda _m: (dark_png, (0, 0, 640, 260)),
+        ocr_runner_fn=fake_dark_ocr,
+        own_rects_fn=lambda: [(200, 10, 440, 60)],
+    )
+    assert len(wrapped_hits) >= 1
+    w_hit = wrapped_hits[0]
+    assert 135 <= w_hit["cy"] <= 140  # strictly first matched line y=130..144, NOT spanning down into line 2!
+    assert 280 <= w_hit["cx"] <= 295  # first-line words "allocated on the stack" x=212..362 -> ~287
+
+    # Anchor prefix / long paragraph query fallback (>6 words with trailing variation)
+    long_hits = find_text_on_screen(
+        "Value types are typically allocated on the stack completely outside",
+        capture_png_fn=lambda _m: (dark_png, (0, 0, 640, 260)),
+        ocr_runner_fn=fake_dark_ocr,
+        own_rects_fn=lambda: [(200, 10, 440, 60)],
+    )
+    assert len(long_hits) >= 1
+    assert 135 <= long_hits[0]["cy"] <= 140
+
+    # UIA automatic fallback when OCR misses, and 10-line diagnostic fallback when both miss
+    uia_clicked: list[dict[str, Any]] = []
+    uia_msg = click_screen_text(
+        "Submit Quiz",
+        find_text_fn=lambda _q: [],
+        find_ui_fn=lambda name, _w: [{"name": name, "control_type": "Button", "window_title": "Brave", "cx": 420, "cy": 220}],
+        click_fn=lambda **kw: uia_clicked.append(kw) or "Clicked left at pixel (420, 220).",
+    )
+    assert "Matched UI fallback control" in uia_msg
+    assert uia_clicked == [{"action": "click", "x": 420, "y": 220, "button": "left", "coord_space": "pixel"}]
+
+    sample_lines = [{"text": f"Option {i}", "cx": 100 + i, "cy": 50 + i * 20} for i in range(12)]
+    miss_msg = click_screen_text(
+        "Completely Missing Answer",
+        find_text_fn=lambda q: [] if q else sample_lines,
+        find_ui_fn=lambda *_a: [],
+    )
+    assert miss_msg.startswith("Error:")
+    assert "@ (" in miss_msg
+    assert miss_msg.count("Option ") == 10  # top 10 distinct non-Vayu OCR lines!

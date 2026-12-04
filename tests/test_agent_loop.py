@@ -383,3 +383,61 @@ def test_agent_memory_fast_path_persists_across_instances(tmp_path: Path) -> Non
     assert "Bengaluru" in ev2[1].text
     store2.close()
     reg2.browser_controller.close()  # type: ignore[attr-defined]
+
+
+def test_agent_recovers_once_from_ollama_xml_syntax_error() -> None:
+    import ollama
+
+    mock_client = MagicMock()
+    mock_client.chat.side_effect = [
+        # Attempt 0: Ollama raises XML syntax error status -1 during tool call parsing
+        ollama.ResponseError(
+            "XML syntax error on line 3: element <function> closed by </parameter>",
+            status_code=-1,
+        ),
+        # Attempt 1 (auto-retried once with recovery nudge): returns crisp short tool call
+        iter(
+            [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {"function": {"name": "get_current_time", "arguments": {}}}
+                        ],
+                    },
+                    "done": False,
+                },
+                {"message": {"role": "assistant", "content": ""}, "done": True, "eval_count": 4, "eval_duration": 40_000_000},
+            ]
+        ),
+        # Final answer turn
+        iter(
+            [
+                {"message": {"role": "assistant", "content": "Checked time cleanly after recovery."}, "done": False},
+                {"message": {"role": "assistant", "content": ""}, "done": True, "eval_count": 5, "eval_duration": 50_000_000},
+            ]
+        ),
+    ]
+
+    brain = VayuBrain(settings=_make_settings(), client=mock_client)
+    agent = VayuAgent(brain=brain, registry=build_default_registry(), fast_path=FastPathRouter())
+
+    events = list(agent.run_turn("check time using tool after complex query"))
+    assert mock_client.chat.call_count == 3
+    retry_sys = mock_client.chat.call_args_list[1].kwargs["messages"][0]["content"]
+    assert "invalid XML syntax" in retry_sys
+    assert "2-5 words" in retry_sys
+    assert any(e.type == "tool_result" and e.tool_name == "get_current_time" for e in events)
+    assert "Checked time cleanly" in "".join(e.text for e in events if e.type == "content")
+
+    # Persistent failure on BOTH attempts must raise after exact 1 retry (never loop)
+    bad_client = MagicMock()
+    bad_client.chat.side_effect = [
+        ollama.ResponseError("XML syntax error on line 3: closed by </parameter>", status_code=-1),
+        ollama.ResponseError("XML syntax error on line 3: closed by </parameter>", status_code=-1),
+    ]
+    bad_agent = VayuAgent(brain=VayuBrain(settings=_make_settings(), client=bad_client), registry=build_default_registry())
+    with pytest.raises(ollama.ResponseError):
+        list(bad_agent.run_turn("please check everything via tool"))
+    assert bad_client.chat.call_count == 2

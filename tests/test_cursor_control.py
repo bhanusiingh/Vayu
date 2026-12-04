@@ -268,3 +268,109 @@ def test_norm1000_virtualdesk_sendinput_dwell_and_target_diagnostics() -> None:
     assert any(s >= 0.040 for s in sleeps)
     assert any(s >= 0.060 for s in sleeps)
     assert (hw_pos[0], hw_pos[1]) == (100, 100)  # restored cleanly after >=60ms dwell
+
+
+def test_default_prepare_target_activates_unfocused_window_with_thread_attach_and_timing() -> None:
+    from vayu.tools.cursor_control import _GA_ROOT, _default_prepare_target
+
+    calls: list[tuple[Any, ...]] = []
+    fg_state = {"hwnd": 999}
+    sleeps: list[float] = []
+
+    class _FakeKernel32:
+        def GetCurrentThreadId(self) -> int:
+            return 111
+
+    class _FakeUser32:
+        def WindowFromPoint(self, _pt: Any) -> int:
+            return 2220
+
+        def GetAncestor(self, hwnd: Any, flag: int) -> int:
+            val = getattr(hwnd, "value", hwnd)
+            if flag == _GA_ROOT:
+                return 222 if int(val) in (2220, 222) else int(val)
+            return int(val)
+
+        def GetWindowTextLengthW(self, hwnd: Any) -> int:
+            return len("C# Quiz - Brave") if int(getattr(hwnd, "value", hwnd)) == 222 else 0
+
+        def GetWindowTextW(self, _hwnd: Any, buf: Any, _n: int) -> int:
+            buf.value = "C# Quiz - Brave"
+            return len("C# Quiz - Brave")
+
+        def GetForegroundWindow(self) -> int:
+            return fg_state["hwnd"]
+
+        def IsWindow(self, _h: Any) -> bool:
+            return True
+
+        def IsIconic(self, _h: Any) -> bool:
+            return False
+
+        def AllowSetForegroundWindow(self, dw_pid: int) -> bool:
+            calls.append(("AllowSetForegroundWindow", dw_pid))
+            return True
+
+        def GetWindowThreadProcessId(self, hwnd: Any, _pid: Any) -> int:
+            val = int(getattr(hwnd, "value", hwnd))
+            return 333 if val == 999 else 444
+
+        def AttachThreadInput(self, attach: int, to: int, flag: bool) -> bool:
+            calls.append(("AttachThreadInput", attach, to, flag))
+            return True
+
+        def BringWindowToTop(self, hwnd: Any) -> bool:
+            calls.append(("BringWindowToTop", int(getattr(hwnd, "value", hwnd))))
+            return True
+
+        def SetForegroundWindow(self, hwnd: Any) -> bool:
+            target = int(getattr(hwnd, "value", hwnd))
+            calls.append(("SetForegroundWindow", target))
+            fg_state["hwnd"] = target
+            return True
+
+        def SendMessageW(self, hwnd: Any, msg: int, _w: int, _l: int) -> int:
+            calls.append(("SendMessageW", int(getattr(hwnd, "value", hwnd)), msg))
+            return 0
+
+    u32 = _FakeUser32()
+    k32 = _FakeKernel32()
+    title, restore_cb, activated = _default_prepare_target(
+        400,
+        500,
+        sleep_fn=sleeps.append,
+        user32=u32,
+        kernel32=k32,
+        is_own_fn=lambda h: int(h) == 888,
+    )
+    assert title == "C# Quiz - Brave"
+    assert restore_cb is None
+    assert activated is True
+    assert ("AllowSetForegroundWindow", -1) in calls
+    assert ("AttachThreadInput", 111, 333, True) in calls
+    assert ("AttachThreadInput", 111, 444, True) in calls
+    assert ("BringWindowToTop", 222) in calls
+    assert ("SetForegroundWindow", 222) in calls
+    assert ("AttachThreadInput", 111, 333, False) in calls
+    assert ("AttachThreadInput", 111, 444, False) in calls
+    assert sleeps == [0.080]
+
+    # Controller reports window title, pixel coords, focus activation note, 50ms hover + 90ms post dwell
+    fg_state["hwnd"] = 999
+    ctrl_sleeps: list[float] = []
+    ctrl = CursorController(
+        Settings(CURSOR_MODE="virtual", CURSOR_GLIDE_MS=0),
+        get_cursor_pos_fn=lambda: (50, 50),
+        set_cursor_pos_fn=lambda _x, _y: True,
+        send_mouse_input_fn=lambda *_a, **_kw: None,
+        get_virtual_bounds_fn=lambda: (0, 0, 1920, 1080),
+        sleep_fn=ctrl_sleeps.append,
+        prepare_target_fn=lambda px, py: _default_prepare_target(
+            px, py, sleep_fn=ctrl_sleeps.append, user32=_FakeUser32(), kernel32=k32, is_own_fn=lambda _h: False
+        ),
+    )
+    res = ctrl.mouse_action("click", x=400, y=500, coord_space="pixel")
+    assert "C# Quiz - Brave" in res
+    assert "(400, 500)" in res
+    assert "focus activated" in res
+    assert 0.050 in ctrl_sleeps and 0.080 in ctrl_sleeps and 0.090 in ctrl_sleeps

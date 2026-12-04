@@ -15,17 +15,45 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
+from PIL import Image, ImageOps, ImageStat
 
 from vayu.tools.cursor_control import ensure_dpi_aware, mouse_action
 from vayu.tools.desktop_control import get_last_external_window, get_own_vayu_hwnds
 from vayu.vision.capture import _create_mss, _grab_region
 
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_OPTION_PREFIX_RE = re.compile(
+    r"^\s*(?:option\s+)?([a-d])(?:\s*[.):\-]\s*|\s+)(.*)$",
+    re.IGNORECASE,
+)
+_DARK_LUMA_THRESHOLD = 135.0
+_OCR_UPSCALE_MAX_DIM = 8000
 
 
 def _norm_text(text: str) -> str:
     return " ".join(_NON_ALNUM_RE.sub(" ", (text or "").lower()).split())
+
+
+def _fuzzy_token_similarity(a: str, b: str) -> float:
+    if a == b:
+        return 1.0
+    if not a or not b:
+        return 0.0
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def _fuzzy_token_overlap(q_tokens: list[str], c_tokens: list[str]) -> float:
+    """Order-aware and typo-tolerant token overlap ratio in [0.0, 1.0]."""
+    if not q_tokens or not c_tokens:
+        return 0.0
+    total = 0.0
+    for qt in q_tokens:
+        if qt in c_tokens:
+            total += 1.0
+            continue
+        best = max(_fuzzy_token_similarity(qt, ct) for ct in c_tokens)
+        total += best if best >= 0.72 else 0.0
+    return total / float(len(q_tokens))
 
 
 def _token_overlap_ratio(query: str, candidate: str) -> float:
@@ -40,10 +68,9 @@ def _token_overlap_ratio(query: str, candidate: str) -> float:
     q_tokens = q_norm.split()
     c_tokens = c_norm.split()
     if q_tokens and c_tokens:
-        shared = sum(1 for tok in q_tokens if tok in c_tokens)
-        tok_ratio = shared / float(max(len(q_tokens), 1))
+        tok_ratio = _fuzzy_token_overlap(q_tokens, c_tokens)
         seq_ratio = difflib.SequenceMatcher(None, q_norm, c_norm).ratio()
-        return max(tok_ratio * 0.9, seq_ratio)
+        return max(tok_ratio * 0.96, seq_ratio)
     return difflib.SequenceMatcher(None, q_norm, c_norm).ratio()
 
 
@@ -53,14 +80,44 @@ def _get_own_window_rects() -> list[tuple[int, int, int, int]]:
         return []
     ensure_dpi_aware()
     u32 = ctypes.windll.user32
+    u32.IsWindow.argtypes = [wintypes.HWND]
+    u32.IsWindow.restype = wintypes.BOOL
+    u32.IsWindowVisible.argtypes = [wintypes.HWND]
+    u32.IsWindowVisible.restype = wintypes.BOOL
+    u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    u32.GetWindowRect.restype = wintypes.BOOL
+
+    own_hwnds: set[int] = set(get_own_vayu_hwnds())
+    own_pid = os.getpid()
+
+    try:
+        enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _collect(hwnd: int, _lparam: int) -> bool:
+            h = wintypes.HWND(hwnd)
+            if u32.IsWindowVisible(h):
+                pid = wintypes.DWORD(0)
+                u32.GetWindowThreadProcessId(h, ctypes.byref(pid))
+                if pid.value and int(pid.value) == own_pid:
+                    own_hwnds.add(int(hwnd))
+            return True
+
+        u32.EnumWindows(enum_proc_type(_collect), 0)
+    except Exception:
+        pass
+
     rects: list[tuple[int, int, int, int]] = []
-    for hwnd in get_own_vayu_hwnds():
-        h = wintypes.HWND(hwnd)
+    seen: set[tuple[int, int, int, int]] = set()
+    for hwnd in own_hwnds:
+        h = wintypes.HWND(int(hwnd))
         if not u32.IsWindow(h) or not u32.IsWindowVisible(h):
             continue
         r = wintypes.RECT()
         if u32.GetWindowRect(h, ctypes.byref(r)):
-            rects.append((int(r.left), int(r.top), int(r.right), int(r.bottom)))
+            box = (int(r.left), int(r.top), int(r.right), int(r.bottom))
+            if box[2] > box[0] and box[3] > box[1] and box not in seen:
+                seen.add(box)
+                rects.append(box)
     return rects
 
 
@@ -108,6 +165,61 @@ def _capture_fullres_monitor_png(monitor: int = 1) -> tuple[Path, tuple[int, int
     return tmp_path, bounds
 
 
+def _inspect_luma_and_build_dark_png(
+    png_path: Path,
+    *,
+    max_dim: int = _OCR_UPSCALE_MAX_DIM,
+) -> tuple[float, Path | None, float]:
+    """Inspect mean image luminance and write an inverted + autocontrast + 2x upscaled PNG copy."""
+    try:
+        with Image.open(png_path) as raw_img:
+            rgb = raw_img.convert("RGB")
+            mean_luma = float(ImageStat.Stat(rgb.convert("L")).mean[0])
+            w, h = rgb.size
+            largest = max(1, w, h)
+            scale = min(2.0, float(max_dim) / float(largest))
+            if scale < 1.0:
+                scale = 1.0
+            enhanced = ImageOps.autocontrast(ImageOps.invert(rgb), cutoff=2)
+            if scale > 1.01:
+                new_size = (max(1, int(round(w * scale))), max(1, int(round(h * scale))))
+                enhanced = enhanced.resize(new_size, Image.Resampling.LANCZOS)
+            tmp = tempfile.NamedTemporaryFile(suffix=".png", prefix="vayu_ocr_dark_", delete=False)
+            enh_path = Path(tmp.name)
+            tmp.close()
+            enhanced.save(enh_path, format="PNG")
+            return mean_luma, enh_path, scale
+    except Exception:
+        return (255.0, None, 1.0)
+
+
+def _rescale_ocr_lines(lines: list[dict[str, Any]], scale: float) -> list[dict[str, Any]]:
+    """Divide upscaled WinRT OCR bounding boxes back to original monitor pixel scale."""
+    if scale <= 0 or abs(scale - 1.0) < 1e-6:
+        return lines
+
+    def _scale_box(entry: dict[str, Any]) -> dict[str, Any]:
+        out = dict(entry)
+        for coord_key in ("x", "y"):
+            if coord_key in out and out[coord_key] is not None:
+                out[coord_key] = int(round(float(out[coord_key]) / scale))
+        for dim_key in ("w", "h"):
+            if dim_key in out and out[dim_key] is not None:
+                out[dim_key] = max(1, int(round(float(out[dim_key]) / scale)))
+        return out
+
+    scaled: list[dict[str, Any]] = []
+    for entry in lines:
+        if not isinstance(entry, dict):
+            continue
+        item = _scale_box(entry) if all(k in entry for k in ("x", "y", "w", "h")) else dict(entry)
+        raw_words = entry.get("words")
+        if isinstance(raw_words, list):
+            item["words"] = [_scale_box(w) for w in raw_words if isinstance(w, dict)]
+        scaled.append(item)
+    return scaled
+
+
 def _run_winrt_ocr_script(
     png_path: Path,
     *,
@@ -124,6 +236,7 @@ try {{
     [void][Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
     [void][Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
     [void][Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
+    [void][Windows.Globalization.Language, Windows.Globalization, ContentType=WindowsRuntime]
     [void][Windows.Media.Ocr.OcrEngine, Windows.Media.Ocr, ContentType=WindowsRuntime]
     $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{
         $_.Name -eq 'AsTask' -and
@@ -137,7 +250,15 @@ try {{
     }}
     $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
     if ($null -eq $engine) {{
-        @{{ ok = $false; error = 'OcrEngine unavailable for current Windows profile language.'; lines = @() }} | ConvertTo-Json -Compress
+        $langs = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages
+        if ($null -ne $langs -and $langs.Count -gt 0) {{
+            $pref = $langs | Where-Object {{ $_.LanguageTag -like 'en-*' }} | Select-Object -First 1
+            if ($null -eq $pref) {{ $pref = $langs[0] }}
+            $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($pref)
+        }}
+    }}
+    if ($null -eq $engine) {{
+        @{{ ok = $false; error = 'No Windows OCR recognizer language pack is installed (install an English OCR pack in Windows Language settings).'; lines = @() }} | ConvertTo-Json -Compress
         exit 0
     }}
     $file = Await-WinRT ([Windows.Storage.StorageFile]::GetFileFromPathAsync('{safe_path}')) ([Windows.Storage.StorageFile])
@@ -191,6 +312,11 @@ try {{
     payload = _parse_json_output(getattr(proc, "stdout", ""))
     if not isinstance(payload, dict):
         return []
+    if payload.get("ok") is False:
+        err = str(payload.get("error") or "").strip()
+        if err:
+            raise RuntimeError(err)
+        return []
     raw_lines = payload.get("lines") or []
     return list(raw_lines) if isinstance(raw_lines, list) else []
 
@@ -219,79 +345,334 @@ def _word_union_box(
     }
 
 
-def _match_line_candidate(query: str, line_entry: dict[str, Any], mon_left: int, mon_top: int) -> dict[str, Any] | None:
-    """Match `query` against an OCR line and narrow box onto exact matched contiguous word span."""
-    line_text = str(line_entry.get("text") or "").strip()
-    if not line_text:
+def _first_matched_line_box(
+    words: list[dict[str, Any]],
+    mon_left: int,
+    mon_top: int,
+) -> dict[str, Any] | None:
+    """Click target box focused squarely on the first matched line's word span."""
+    if not words:
         return None
-    raw_words = [w for w in (line_entry.get("words") or []) if isinstance(w, dict)]
+    first_line = min(int(w.get("line_idx", 0)) for w in words)
+    first_line_words = [w for w in words if int(w.get("line_idx", 0)) == first_line]
+    return _word_union_box(first_line_words, mon_left, mon_top)
 
-    line_box: dict[str, Any] | None = None
-    if raw_words:
-        line_box = _word_union_box(raw_words, mon_left, mon_top)
-    elif all(k in line_entry for k in ("x", "y", "w", "h")):
-        lx = mon_left + int(line_entry["x"])
-        ly = mon_top + int(line_entry["y"])
-        lw = max(1, int(line_entry["w"]))
-        lh = max(1, int(line_entry["h"]))
-        line_box = {"x": lx, "y": ly, "w": lw, "h": lh, "cx": lx + lw // 2, "cy": ly + lh // 2}
 
-    if line_box is None:
+def _extract_visible_lines_and_words(
+    ocr_lines: list[dict[str, Any]],
+    mon_left: int,
+    mon_top: int,
+    own_rects: list[tuple[int, int, int, int]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Filter out Vayu's own windows and sort lines & flattened words top-to-bottom, left-to-right."""
+    line_records: list[dict[str, Any]] = []
+    for entry in ocr_lines:
+        if not isinstance(entry, dict):
+            continue
+        line_text = " ".join(str(entry.get("text") or "").strip().split())
+        raw_words = [w for w in (entry.get("words") or []) if isinstance(w, dict)]
+        visible_words: list[dict[str, Any]] = []
+
+        for w in raw_words:
+            ww = int(w.get("w", 0))
+            wh = int(w.get("h", 0))
+            if ww <= 0 or wh <= 0:
+                continue
+            wx = int(w.get("x", 0))
+            wy = int(w.get("y", 0))
+            cx = mon_left + wx + ww // 2
+            cy = mon_top + wy + wh // 2
+            if _point_in_rects(cx, cy, own_rects):
+                continue
+            w_text = str(w.get("text") or "").strip()
+            if w_text:
+                visible_words.append({"text": w_text, "x": wx, "y": wy, "w": ww, "h": wh})
+
+        if not visible_words and all(k in entry for k in ("x", "y", "w", "h")) and line_text:
+            lx = int(entry["x"])
+            ly = int(entry["y"])
+            lw = max(1, int(entry["w"]))
+            lh = max(1, int(entry["h"]))
+            if not _point_in_rects(mon_left + lx + lw // 2, mon_top + ly + lh // 2, own_rects):
+                visible_words.append({"text": line_text, "x": lx, "y": ly, "w": lw, "h": lh})
+
+        if not visible_words:
+            continue
+
+        visible_words.sort(key=lambda w: int(w["x"]))
+        box = _word_union_box(visible_words, mon_left, mon_top)
+        if box is None:
+            continue
+        rebuilt_text = " ".join(str(w["text"]) for w in visible_words)
+        line_records.append(
+            {
+                **box,
+                "text": line_text if len(visible_words) == len(raw_words) and line_text else rebuilt_text,
+                "words": visible_words,
+            }
+        )
+
+    line_records.sort(key=lambda ln: (int(ln["y"]), int(ln["x"])))
+
+    flat_words: list[dict[str, Any]] = []
+    for l_idx, ln in enumerate(line_records):
+        for w in ln["words"]:
+            flat_words.append(
+                {
+                    **w,
+                    "line_idx": l_idx,
+                    "line_y": int(ln["y"]),
+                }
+            )
+    return line_records, flat_words
+
+
+def _words_vertically_contiguous(words: list[dict[str, Any]]) -> bool:
+    """Prevent cross-line matching from bridging separate options or distant page blocks."""
+    if len(words) <= 1:
+        return True
+    for a, b in zip(words, words[1:]):
+        if int(a["line_idx"]) != int(b["line_idx"]):
+            h_ref = max(int(a.get("h", 16)), int(b.get("h", 16)), 12)
+            top_diff = abs(int(b["y"]) - int(a["y"]))
+            if top_diff > max(2.6 * h_ref, 42):
+                return False
+    return True
+
+
+def _span_f1_score(q_tokens: list[str], c_tokens: list[str]) -> float:
+    """Symmetric F1 token overlap score preventing large noisy windows from beating tight matches."""
+    if not q_tokens or not c_tokens:
+        return 0.0
+    matched_q = 0.0
+    for qt in q_tokens:
+        best = 1.0 if qt in c_tokens else max(_fuzzy_token_similarity(qt, ct) for ct in c_tokens)
+        if best >= 0.72:
+            matched_q += best
+    recall = matched_q / float(len(q_tokens))
+    precision = min(1.0, matched_q / float(len(c_tokens)))
+    if recall + precision <= 0.0:
+        return 0.0
+    return (2.0 * precision * recall) / (precision + recall)
+
+
+def _trim_token_slice(
+    q_tokens: list[str],
+    raw_stream_tokens: list[str],
+    start_tok: int,
+    end_tok: int,
+) -> tuple[int, int]:
+    """Strip leading and trailing unmatched words from a candidate span before computing click box."""
+    q_set = set(q_tokens)
+
+    def _matches_query(tok: str) -> bool:
+        return tok in q_set or max(_fuzzy_token_similarity(qt, tok) for qt in q_tokens) >= 0.72
+
+    s, e = start_tok, end_tok
+    while s < e and not _matches_query(raw_stream_tokens[s]):
+        s += 1
+    while e > s and not _matches_query(raw_stream_tokens[e - 1]):
+        e -= 1
+    return s, e
+
+
+def _build_token_stream(flat_words: list[dict[str, Any]]) -> list[tuple[str, int]]:
+    stream: list[tuple[str, int]] = []
+    for idx, word in enumerate(flat_words):
+        sub_tokens = _norm_text(str(word.get("text") or "")).split()
+        for tok in sub_tokens:
+            stream.append((tok, idx))
+    return stream
+
+
+def _span_words_for_token_slice(
+    flat_words: list[dict[str, Any]],
+    token_stream: list[tuple[str, int]],
+    start_tok: int,
+    end_tok: int,
+) -> list[dict[str, Any]]:
+    word_indices = sorted({token_stream[i][1] for i in range(start_tok, end_tok)})
+    return [flat_words[wi] for wi in word_indices]
+
+
+def _make_hit(
+    words: list[dict[str, Any]],
+    mon_left: int,
+    mon_top: int,
+    *,
+    tier: int,
+    score: float,
+    display_text: str | None = None,
+) -> dict[str, Any] | None:
+    box = _first_matched_line_box(words, mon_left, mon_top)
+    if box is None:
         return None
+    full_span_text = display_text or " ".join(str(w.get("text") or "").strip() for w in words).strip()
+    return {
+        **box,
+        "text": full_span_text,
+        "tier": tier,
+        "score": float(score),
+    }
 
+
+def _dedupe_hits(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    hits.sort(key=lambda m: (int(m["tier"]), -float(m["score"]), int(m["cy"]), int(m["cx"])))
+    deduped: list[dict[str, Any]] = []
+    for hit in hits:
+        duplicate = False
+        for kept in deduped:
+            same_y = abs(int(hit["cy"]) - int(kept["cy"])) <= 16
+            horiz_close = abs(int(hit["cx"]) - int(kept["cx"])) <= max(40, min(int(hit["w"]), int(kept["w"])) // 2)
+            if same_y and horiz_close:
+                duplicate = True
+                break
+        if not duplicate:
+            deduped.append(hit)
+    return deduped
+
+
+def _match_query_across_words(
+    query: str,
+    flat_words: list[dict[str, Any]],
+    mon_left: int,
+    mon_top: int,
+) -> list[dict[str, Any]]:
     q_low = " ".join(query.lower().split())
-    q_norm = _norm_text(query)
-    if not q_norm:
-        return {**line_box, "text": line_text, "tier": 0, "score": 1.0}
+    q_tokens = _norm_text(query).split()
+    if not flat_words or not q_tokens:
+        return []
 
-    # Try narrowing onto the exact matched contiguous word span inside the line
-    best_span_box: dict[str, Any] | None = None
-    best_tier = 9
-    best_score = 0.0
+    token_stream = _build_token_stream(flat_words)
+    if not token_stream:
+        return []
 
-    q_tokens = q_norm.split()
-    n_words = len(raw_words)
-    if n_words > 0 and q_tokens:
-        max_win = min(n_words, len(q_tokens) + 2)
-        min_win = max(1, min(n_words, len(q_tokens)))
-        for win_len in range(min_win, max_win + 1):
-            for start in range(0, n_words - win_len + 1):
-                span = raw_words[start : start + win_len]
-                span_raw = " ".join(str(w.get("text") or "").strip() for w in span).strip()
-                span_low = span_raw.lower()
-                span_norm = _norm_text(span_raw)
-                if q_low == span_low or (q_low in span_low and win_len == len(q_tokens)):
-                    tier, score = (0, 1.0)
-                elif q_norm == span_norm:
-                    tier, score = (1, 0.98)
-                elif q_norm in span_norm and win_len <= len(q_tokens) + 1:
-                    tier, score = (1, 0.92)
-                else:
-                    ratio = _token_overlap_ratio(query, span_raw)
-                    if ratio < 0.72:
+    raw_stream_tokens = [tok for tok, _wi in token_stream]
+    n_tok = len(token_stream)
+    q_len = len(q_tokens)
+    hits: list[dict[str, Any]] = []
+
+    # Tier 0: Exact contiguous normalized token match (works both within a line and across wrapped lines)
+    if n_tok >= q_len:
+        for s in range(0, n_tok - q_len + 1):
+            if raw_stream_tokens[s : s + q_len] != q_tokens:
+                continue
+            span_words = _span_words_for_token_slice(flat_words, token_stream, s, s + q_len)
+            if not _words_vertically_contiguous(span_words):
+                continue
+            span_raw = " ".join(str(w["text"]) for w in span_words)
+            span_low = span_raw.lower()
+            exact_case = q_low == span_low or (q_low in span_low and len(q_tokens) >= 1)
+            hit = _make_hit(
+                span_words,
+                mon_left,
+                mon_top,
+                tier=0,
+                score=1.0 if exact_case else 0.98,
+                display_text=span_raw,
+            )
+            if hit is not None:
+                hits.append(hit)
+
+    if hits:
+        return _dedupe_hits(hits)
+
+    # Tier 1: Fuzzy full-query contiguous token window (tolerates minor OCR punctuation/char slips)
+    min_win = max(1, q_len - 1)
+    max_win = min(n_tok, q_len + 2)
+    q_tok_set = set(q_tokens)
+    for win_len in range(min_win, max_win + 1):
+        for s in range(0, n_tok - win_len + 1):
+            win_toks = raw_stream_tokens[s : s + win_len]
+            # Fast lexical gate before fuzzy scoring
+            if not (q_tok_set.intersection(win_toks) or any(_fuzzy_token_similarity(q_tokens[0], wt) >= 0.78 for wt in win_toks)):
+                continue
+            ts, te = _trim_token_slice(q_tokens, raw_stream_tokens, s, s + win_len)
+            if te <= ts:
+                continue
+            trimmed_toks = raw_stream_tokens[ts:te]
+            ratio = _span_f1_score(q_tokens, trimmed_toks)
+            if ratio < 0.78:
+                continue
+            span_words = _span_words_for_token_slice(flat_words, token_stream, ts, te)
+            if not _words_vertically_contiguous(span_words):
+                continue
+            hit = _make_hit(span_words, mon_left, mon_top, tier=1, score=min(0.95, ratio))
+            if hit is not None:
+                hits.append(hit)
+
+    if hits:
+        return _dedupe_hits(hits)
+
+    # Tier 2: Anchor prefix / 3-5 word sub-span fallback for long wrapped options
+    if q_len >= 4:
+        for sub_len in range(min(5, q_len - 1), 2, -1):
+            for offset in range(0, q_len - sub_len + 1):
+                sub_q = q_tokens[offset : offset + sub_len]
+                sub_set = set(sub_q)
+                prefix_bonus = 0.02 if offset == 0 else 0.0
+                for s in range(0, n_tok - sub_len + 1):
+                    win_toks = raw_stream_tokens[s : s + sub_len]
+                    if not (sub_set.intersection(win_toks) or _fuzzy_token_similarity(sub_q[0], win_toks[0]) >= 0.8):
                         continue
-                    tier, score = (2, ratio)
+                    ts, te = _trim_token_slice(sub_q, raw_stream_tokens, s, s + sub_len)
+                    if te <= ts:
+                        continue
+                    trimmed_toks = raw_stream_tokens[ts:te]
+                    ratio = _span_f1_score(sub_q, trimmed_toks)
+                    if ratio < 0.78:
+                        continue
+                    span_words = _span_words_for_token_slice(flat_words, token_stream, ts, te)
+                    if not _words_vertically_contiguous(span_words):
+                        continue
+                    hit = _make_hit(
+                        span_words,
+                        mon_left,
+                        mon_top,
+                        tier=2,
+                        score=min(0.92, ratio * 0.90 + prefix_bonus),
+                    )
+                    if hit is not None:
+                        hits.append(hit)
+            if hits:
+                return _dedupe_hits(hits)
 
-                if (tier, -score) < (best_tier, -best_score):
-                    span_box = _word_union_box(span, mon_left, mon_top)
-                    if span_box is not None:
-                        best_tier, best_score = tier, score
-                        best_span_box = {**span_box, "text": span_raw, "tier": tier, "score": score}
+    # Tier 3: Option-letter ("A.", "B)", "Option B") + remaining token overlap fallback
+    opt_match = _OPTION_PREFIX_RE.match(query)
+    if opt_match:
+        letter = opt_match.group(1).lower()
+        rest_tokens = _norm_text(opt_match.group(2) or "").split()
+        by_line: dict[int, list[dict[str, Any]]] = {}
+        for w in flat_words:
+            by_line.setdefault(int(w["line_idx"]), []).append(w)
 
-    if best_span_box is not None:
-        return best_span_box
+        for w_idx, w in enumerate(flat_words):
+            w_norm = _norm_text(str(w["text"]))
+            if w_norm != letter:
+                continue
+            line_words = by_line.get(int(w["line_idx"]), [w])
+            # Consider that option line plus next wrapped line if adjacent
+            next_line_words = by_line.get(int(w["line_idx"]) + 1, [])
+            combined_words = list(line_words)
+            if next_line_words and _words_vertically_contiguous([line_words[-1], next_line_words[0]]):
+                combined_words.extend(next_line_words)
+            combined_toks = [t for cw in combined_words for t in _norm_text(str(cw["text"])).split()]
+            if rest_tokens:
+                overlap = _fuzzy_token_overlap(rest_tokens, combined_toks)
+                if overlap < 0.40:
+                    continue
+                score = 0.75 + 0.15 * overlap
+            else:
+                # Only accept bare option letter when word begins cleanly on line or has badge punctuation
+                raw_tok = str(w["text"]).strip()
+                if line_words and w is not line_words[0] and not any(ch in raw_tok for ch in (".", ")", ":")):
+                    continue
+                score = 0.78
+            hit = _make_hit(line_words, mon_left, mon_top, tier=3, score=score)
+            if hit is not None:
+                hits.append(hit)
 
-    # Whole-line fallback checks
-    line_low = " ".join(line_text.lower().split())
-    line_norm = _norm_text(line_text)
-    if q_low in line_low:
-        return {**line_box, "text": line_text, "tier": 0, "score": 0.99}
-    if q_norm in line_norm:
-        return {**line_box, "text": line_text, "tier": 1, "score": 0.94}
-    ratio = _token_overlap_ratio(query, line_text)
-    if ratio >= 0.72:
-        return {**line_box, "text": line_text, "tier": 2, "score": ratio}
-    return None
+    return _dedupe_hits(hits)
 
 
 def find_text_on_screen(
@@ -302,70 +683,89 @@ def find_text_on_screen(
     ocr_runner_fn: Callable[[Path], list[dict[str, Any]]] | None = None,
     own_rects_fn: Callable[[], list[tuple[int, int, int, int]]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Detect on-screen text lines via Windows 11 WinRT OCR, returning physical pixel boxes."""
+    """Detect on-screen text via WinRT OCR (auto dark-mode invert+2x upscale, cross-line matching)."""
     tmp_path: Path | None = None
+    enh_path: Path | None = None
     should_unlink = capture_png_fn is None
+    ocr_fn = ocr_runner_fn or _run_winrt_ocr_script
+    own_rects = (own_rects_fn or _get_own_window_rects)()
+    cleaned_query = " ".join((query or "").strip().split())
+
     try:
         cap_fn = capture_png_fn or _capture_fullres_monitor_png
         tmp_path, bounds = cap_fn(monitor)
         mon_left, mon_top = int(bounds[0]), int(bounds[1])
-        ocr_lines = (ocr_runner_fn or _run_winrt_ocr_script)(tmp_path)
+
+        mean_luma, enh_path, enh_scale = _inspect_luma_and_build_dark_png(tmp_path)
+        is_dark = mean_luma < _DARK_LUMA_THRESHOLD and enh_path is not None
+
+        def _evaluate_lines(raw_lines: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+            lines, flat = _extract_visible_lines_and_words(raw_lines, mon_left, mon_top, own_rects)
+            if not cleaned_query:
+                all_boxes = [
+                    {
+                        "text": ln["text"],
+                        "x": ln["x"],
+                        "y": ln["y"],
+                        "w": ln["w"],
+                        "h": ln["h"],
+                        "cx": ln["cx"],
+                        "cy": ln["cy"],
+                    }
+                    for ln in lines
+                ]
+                return all_boxes, lines
+            found = _match_query_across_words(cleaned_query, flat, mon_left, mon_top)
+            formatted = [
+                {
+                    "text": m["text"],
+                    "x": m["x"],
+                    "y": m["y"],
+                    "w": m["w"],
+                    "h": m["h"],
+                    "cx": m["cx"],
+                    "cy": m["cy"],
+                    "score": round(float(m["score"]), 3),
+                }
+                for m in found
+            ]
+            return formatted, lines
+
+        if is_dark and enh_path is not None:
+            enh_lines = _rescale_ocr_lines(ocr_fn(enh_path), enh_scale)
+            results, vis_lines = _evaluate_lines(enh_lines)
+            if results or not cleaned_query:
+                if not cleaned_query and not vis_lines:
+                    raw_res, _ = _evaluate_lines(ocr_fn(tmp_path))
+                    return raw_res
+                return results
+            # Fallback to raw pass in case bright modal inside dark desktop contains the target
+            raw_res, _ = _evaluate_lines(ocr_fn(tmp_path))
+            return raw_res
+
+        raw_lines = ocr_fn(tmp_path)
+        results, vis_lines = _evaluate_lines(raw_lines)
+        if results and cleaned_query:
+            return results
+        if enh_path is not None and (not vis_lines or cleaned_query):
+            enh_lines = _rescale_ocr_lines(ocr_fn(enh_path), enh_scale)
+            enh_res, enh_vis = _evaluate_lines(enh_lines)
+            if not cleaned_query:
+                return enh_res if len(enh_vis) > len(vis_lines) else results
+            if enh_res:
+                return enh_res
+        return results
     finally:
+        if enh_path is not None:
+            try:
+                enh_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         if should_unlink and tmp_path is not None:
             try:
                 tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
-
-    own_rects = (own_rects_fn or _get_own_window_rects)()
-    cleaned_query = " ".join((query or "").strip().split())
-
-    if not cleaned_query:
-        all_boxes: list[dict[str, Any]] = []
-        for entry in ocr_lines:
-            if not isinstance(entry, dict):
-                continue
-            box = _match_line_candidate("", entry, mon_left, mon_top)
-            if box is None:
-                continue
-            if _point_in_rects(int(box["cx"]), int(box["cy"]), own_rects):
-                continue
-            all_boxes.append({
-                "text": box["text"],
-                "x": box["x"],
-                "y": box["y"],
-                "w": box["w"],
-                "h": box["h"],
-                "cx": box["cx"],
-                "cy": box["cy"],
-            })
-        return all_boxes
-
-    matches: list[dict[str, Any]] = []
-    for entry in ocr_lines:
-        if not isinstance(entry, dict):
-            continue
-        hit = _match_line_candidate(cleaned_query, entry, mon_left, mon_top)
-        if hit is None:
-            continue
-        if _point_in_rects(int(hit["cx"]), int(hit["cy"]), own_rects):
-            continue
-        matches.append(hit)
-
-    matches.sort(key=lambda m: (int(m["tier"]), -float(m["score"]), int(m["cy"]), int(m["cx"])))
-    return [
-        {
-            "text": m["text"],
-            "x": m["x"],
-            "y": m["y"],
-            "w": m["w"],
-            "h": m["h"],
-            "cx": m["cx"],
-            "cy": m["cy"],
-            "score": round(float(m["score"]), 3),
-        }
-        for m in matches
-    ]
 
 
 def click_screen_text(
@@ -374,36 +774,74 @@ def click_screen_text(
     button: str = "left",
     *,
     find_text_fn: Callable[[str], list[dict[str, Any]]] | None = None,
+    find_ui_fn: Callable[[str, str], list[dict[str, Any]]] | None = None,
     click_fn: Callable[..., str] | None = None,
 ) -> str:
-    """Locate visible text via Windows 11 WinRT OCR and click its exact bounding-box center."""
+    """Locate visible text via WinRT OCR (with UIA Name fallback) and click its center cleanly."""
     query = " ".join((text or "").strip().split())
     if not query:
         return "Error: Text to click cannot be empty."
 
     finder = find_text_fn or (lambda q: find_text_on_screen(q))
+    clicker = click_fn or mouse_action
     try:
         matches = finder(query)
     except Exception as exc:
         return f"Error: Screen OCR capture failed: {exc}"
 
     if not matches:
-        sample_snippets: list[str] = []
-        if find_text_fn is None:
+        # Automatic UIAutomation Name fallback before giving up
+        ui_finder = find_ui_fn or (find_ui_control if find_text_fn is None else None)
+        if ui_finder is not None:
             try:
-                all_lines = find_text_on_screen("")
-                all_texts = [str(item.get("text") or "").strip() for item in all_lines if item.get("text")]
-                scored = sorted(
-                    all_texts,
-                    key=lambda s: -_token_overlap_ratio(query, s),
-                )
-                sample_snippets = scored[:5]
+                ui_hits = ui_finder(query, "")
             except Exception:
-                sample_snippets = []
-        if sample_snippets:
+                ui_hits = []
+            if ui_hits:
+                occ = max(1, int(occurrence))
+                uhit = ui_hits[occ - 1] if occ <= len(ui_hits) else ui_hits[0]
+                click_msg = clicker(
+                    action="click",
+                    x=int(uhit["cx"]),
+                    y=int(uhit["cy"]),
+                    button=button,
+                    coord_space="pixel",
+                )
+                win_label = uhit.get("window_title") or "target window"
+                return (
+                    f"Matched UI fallback control '{uhit['name']}' "
+                    f"({uhit.get('control_type', 'Control')}) on '{win_label}' -> {click_msg}"
+                )
+
+        sample_items: list[dict[str, Any]] = []
+        try:
+            all_lines = finder("")
+            seen_texts: set[str] = set()
+            distinct_lines: list[dict[str, Any]] = []
+            for item in all_lines:
+                txt = str(item.get("text") or "").strip()
+                if not txt or txt in seen_texts:
+                    continue
+                seen_texts.add(txt)
+                distinct_lines.append(item)
+            distinct_lines.sort(
+                key=lambda item: (-_token_overlap_ratio(query, str(item.get("text") or "")), int(item.get("cy", 0)))
+            )
+            sample_items = distinct_lines[:10]
+        except Exception:
+            sample_items = []
+
+        if sample_items:
+            formatted_samples: list[str] = []
+            for item in sample_items:
+                txt = str(item.get("text") or "").strip()
+                if "cx" in item and "cy" in item:
+                    formatted_samples.append(f"{txt!r} @ ({int(item['cx'])}, {int(item['cy'])})")
+                else:
+                    formatted_samples.append(repr(txt))
             return (
-                f"Error: Text '{query}' was not found on screen. "
-                f"Closest detected snippets: {'; '.join(repr(s) for s in sample_snippets)}."
+                f"Error: Text '{query}' was not found on screen or UI controls. "
+                f"Visible OCR lines (pass a short 2-5 word phrase): {'; '.join(formatted_samples)}."
             )
         return f"Error: Text '{query}' was not found on screen."
 
@@ -415,7 +853,6 @@ def click_screen_text(
         )
 
     hit = matches[occ - 1]
-    clicker = click_fn or mouse_action
     click_msg = clicker(
         action="click",
         x=int(hit["cx"]),

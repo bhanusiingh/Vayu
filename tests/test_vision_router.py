@@ -55,3 +55,31 @@ def test_vision_router_detects_screen_window_webcam(prompt: str, expected: str) 
 def test_vision_router_ignores_non_vision_commands(prompt: str) -> None:
     router = VisionRouter()
     assert router.detect(prompt) is None
+
+
+@pytest.mark.parametrize(
+    ("prompt", "expect_grid", "expect_tools"),
+    [
+        ("select correct answer", True, True),
+        ("select the right option", True, True),
+        ("select corre answer", True, True),
+        ("see my creen and slect the correct answer", True, True),
+        ("choose the right option", True, True),
+        ("pick the best answer", True, True),
+        ("solve the quiz on screen", True, True),
+        ("see my creen", False, False),
+    ],
+)
+def test_vision_router_handles_mcq_selection_and_fast_typos(
+    prompt: str,
+    expect_grid: bool,
+    expect_tools: bool,
+) -> None:
+    from vayu.core.agent import _vision_requires_tools
+
+    router = VisionRouter()
+    assert router.detect(prompt) == "screen"
+    assert router.needs_click_grid(prompt) is expect_grid
+    assert _vision_requires_tools(prompt) is expect_tools
+    assert router.detect("read what I selected") is None
+    assert router.detect("explain highlighted text") is None

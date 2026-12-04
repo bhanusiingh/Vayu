@@ -716,8 +716,9 @@ def build_default_registry(
     registry.register(
         name="read_selected_text",
         description=(
-            "Copy ONLY the user's currently highlighted text from their last active window "
-            "(uses Ctrl+C only, never Ctrl+A). Preserves existing clipboard."
+            "Reads text currently highlighted/selected by the user's cursor via clipboard "
+            "(Ctrl+C only, never Ctrl+A). NEVER use this when the user asks to 'select an option', "
+            "'select the correct answer', choose an MCQ answer, or read the screen."
         ),
         parameters={
             "type": "object",
@@ -873,7 +874,10 @@ def build_default_registry(
             "properties": {
                 "text": {
                     "type": "string",
-                    "description": "Exact or partial visible text to find and click on screen.",
+                    "description": (
+                        "Short, unique 2-5 word visible phrase from the target option/button "
+                        "(e.g. 'Just-in-Time', 'allocated on the stack'). Avoid multi-sentence paragraphs."
+                    ),
                 },
                 "occurrence": {
                     "type": "integer",
